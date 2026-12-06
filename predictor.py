@@ -1,4 +1,18 @@
-"""Poisson / Dixon-Coles football match predictor."""
+"""Poisson / Dixon-Coles football match predictor.
+
+Model: Dixon-Coles (1997) extension of the bivariate Poisson goals model,
+fitted by maximum likelihood on historical results with:
+
+  * Exponential time-decay weighting — recent matches count for more than
+    old ones (phi = exp(-xi * age_in_days)). This is the recency mechanism
+    from the original Dixon-Coles paper; without it a game from three
+    seasons ago would count the same as one played last week.
+  * Dixon-Coles low-score correction for the correlated 0-0 / 1-0 / 0-1 / 1-1
+    outcomes.
+  * A conservative fallback profile for teams not seen in the training
+    window (newly promoted sides, early season), so a fixture still gets a
+    usable estimate instead of failing outright.
+"""
 from __future__ import annotations
 
 import pickle
@@ -14,15 +28,47 @@ from scipy.stats import poisson
 class PoissonPredictor:
     """Dixon-Coles (1997) extension of the basic Poisson goals model."""
 
-    def __init__(self, use_dixon_coles: bool = True):
+    def __init__(self, use_dixon_coles: bool = True, half_life_days: Optional[float] = 180.0):
         self.use_dixon_coles = use_dixon_coles
+        # Half-life of a result's influence, in days. A match this old counts
+        # half as much as a match played today. 180 days (~half a season)
+        # keeps the current season dominant while still using prior seasons
+        # with diminishing weight. Set to None to disable time weighting.
+        self.half_life_days = half_life_days
         self.team_params: Dict[str, Dict[str, float]] = {}
         self.home_advantage = 0.3
         self.rho = -0.1
         self.league: Optional[str] = None
+        # Fallback profile for unknown/promoted teams (set during fit).
+        self.baseline_attack = 0.0
+        self.baseline_defense = 0.0
+        # Diagnostics
+        self.n_matches = 0
+        self.effective_n = 0.0
+        self.trained_through: Optional[str] = None
 
-    def fit(self, df: pd.DataFrame, league: Optional[str] = None, max_iter: int = 200):
-        """Fit via MLE. df needs: HomeTeam, AwayTeam, FTHG, FTAG."""
+    # ------------------------------------------------------------------ fit
+
+    def _time_weights(self, df: pd.DataFrame, ref_date=None) -> np.ndarray:
+        """Exponential decay weight per match based on its age in days."""
+        if not self.half_life_days or 'Date' not in df.columns:
+            return np.ones(len(df))
+        dates = pd.to_datetime(df['Date'], dayfirst=True, errors='coerce')
+        ref = pd.to_datetime(ref_date) if ref_date is not None else dates.max()
+        if pd.isna(ref):
+            return np.ones(len(df))
+        age = (ref - dates).dt.days.astype('float64')
+        med = age.median()
+        age = age.fillna(med if np.isfinite(med) else 0.0)
+        age = np.clip(age.values, 0.0, None)
+        xi = np.log(2.0) / float(self.half_life_days)
+        self.trained_through = str(pd.Timestamp(ref).date())
+        return np.exp(-xi * age)
+
+    def fit(self, df: pd.DataFrame, league: Optional[str] = None,
+            max_iter: int = 200, ref_date=None):
+        """Fit via weighted MLE. df needs: HomeTeam, AwayTeam, FTHG, FTAG
+        and, for time weighting, Date."""
         self.league = league
         teams = sorted(set(df['HomeTeam']).union(df['AwayTeam']))
         n = len(teams)
@@ -32,6 +78,8 @@ class PoissonPredictor:
         away_ids = df['AwayTeam'].map(idx).values
         hg = df['FTHG'].values.astype(int)
         ag = df['FTAG'].values.astype(int)
+
+        weights = self._time_weights(df, ref_date)
 
         x0 = np.concatenate([np.zeros(n), np.zeros(n), [0.3], [-0.1]])
 
@@ -44,7 +92,7 @@ class PoissonPredictor:
             if self.use_dixon_coles:
                 adj = self._dc_adj_vec(hg, ag, lam_h, lam_a, rho)
                 log_p = log_p + np.log(np.clip(adj, 1e-10, None))
-            return -np.sum(log_p)
+            return -np.sum(weights * log_p)
 
         constraints = [{'type': 'eq', 'fun': lambda x: np.sum(x[:n])}]
         result = minimize(neg_log_lik, x0, constraints=constraints,
@@ -54,6 +102,18 @@ class PoissonPredictor:
                             for t in teams}
         self.home_advantage = p[2*n]
         self.rho = p[2*n + 1]
+
+        # Conservative fallback for unseen teams. Promoted / newly-added sides
+        # are, on average, below the league mean: give them a weak attack
+        # (25th percentile) and a leaky defence (75th percentile of the
+        # defence parameter, where higher = concedes more).
+        atks = np.array([v['attack'] for v in self.team_params.values()])
+        dfns = np.array([v['defense'] for v in self.team_params.values()])
+        self.baseline_attack = float(np.percentile(atks, 25)) if len(atks) else 0.0
+        self.baseline_defense = float(np.percentile(dfns, 75)) if len(dfns) else 0.0
+
+        self.n_matches = int(len(df))
+        self.effective_n = float(np.sum(weights))
         return self
 
     @staticmethod
@@ -67,15 +127,26 @@ class PoissonPredictor:
         adj[m11] = 1 - rho
         return adj
 
+    # -------------------------------------------------------------- predict
+
     def known_teams(self) -> List[str]:
         return sorted(self.team_params.keys())
 
-    def predict_match(self, home: str, away: str, max_goals: int = 6) -> Dict:
-        if home not in self.team_params or away not in self.team_params:
-            missing = [t for t in (home, away) if t not in self.team_params]
-            raise ValueError(f"Unknown team(s): {missing}")
+    def _params_for(self, team: str):
+        """Return (params, is_known). Unknown teams get the fallback profile."""
+        p = self.team_params.get(team)
+        if p is not None:
+            return p, True
+        return {'attack': self.baseline_attack, 'defense': self.baseline_defense}, False
 
-        h = self.team_params[home]; a = self.team_params[away]
+    def predict_match(self, home: str, away: str, max_goals: int = 6,
+                      allow_unknown: bool = False) -> Dict:
+        h, h_known = self._params_for(home)
+        a, a_known = self._params_for(away)
+        unknown = [t for t, k in ((home, h_known), (away, a_known)) if not k]
+        if unknown and not allow_unknown:
+            raise ValueError(f"Unknown team(s): {unknown}")
+
         lam_h = float(np.exp(h['attack'] + a['defense'] + self.home_advantage))
         lam_a = float(np.exp(a['attack'] + h['defense']))
 
@@ -83,10 +154,16 @@ class PoissonPredictor:
         p_h = poisson.pmf(i, lam_h); p_a = poisson.pmf(i, lam_a)
         m = np.outer(p_h, p_a)
         if self.use_dixon_coles:
-            m[0, 0] *= 1 - lam_h * lam_a * self.rho
-            m[0, 1] *= 1 + lam_h * self.rho
-            m[1, 0] *= 1 + lam_a * self.rho
-            m[1, 1] *= 1 - self.rho
+            # Clamp rho to the range that keeps all four adjusted cells
+            # non-negative for these particular lambdas.
+            lo = max(-1.0 / lam_h, -1.0 / lam_a)
+            hi = min(1.0 / (lam_h * lam_a), 1.0)
+            rho = min(max(self.rho, lo + 1e-6), hi - 1e-6)
+            m[0, 0] *= 1 - lam_h * lam_a * rho
+            m[0, 1] *= 1 + lam_h * rho
+            m[1, 0] *= 1 + lam_a * rho
+            m[1, 1] *= 1 - rho
+        m = np.clip(m, 0, None)
         m /= m.sum()
 
         home_win = float(np.tril(m, -1).sum())
@@ -104,7 +181,7 @@ class PoissonPredictor:
         )
         top = [{'score': s, 'pct': round(p * 100, 1)} for p, s in flat[:5]]
 
-        return {
+        result = {
             'home': home, 'away': away,
             'expected_goals': {'home': round(lam_h, 2), 'away': round(lam_a, 2)},
             'win_probs': {
@@ -122,26 +199,52 @@ class PoissonPredictor:
             },
             'top_scorelines': top,
         }
+        if unknown:
+            # Estimate based on the fallback profile — flag it clearly.
+            result['estimated'] = True
+            result['unknown_teams'] = unknown
+        return result
 
     def value_bets(self, home: str, away: str, odds: Dict[str, float],
-                   min_edge: float = 3.0) -> Dict:
-        """Compare model to decimal odds. odds keys: home, draw, away."""
-        pred = self.predict_match(home, away)
+                   min_edge: float = 3.0, allow_unknown: bool = False) -> Dict:
+        """Compare model to decimal odds. odds keys: home, draw, away.
+
+        A pick is flagged as value only when it has a positive expected-value
+        edge at the best available price AND the model rates it more likely
+        than the de-vigged market consensus. The second test removes false
+        positives created by a single generous bookmaker quote. Picks on an
+        estimated (unknown-team) fixture are never flagged as value.
+        """
+        pred = self.predict_match(home, away, allow_unknown=allow_unknown)
+        estimated = bool(pred.get('estimated'))
         wp = pred['win_probs']
         model_p = {'home': wp['home']/100, 'draw': wp['draw']/100, 'away': wp['away']/100}
+
+        # De-vig: normalise implied probabilities so they sum to 1, stripping
+        # the bookmaker overround to get a fair market consensus probability.
+        inv = {k: 1.0 / odds[k] for k in ('home', 'draw', 'away')
+               if odds.get(k)}
+        overround = sum(inv.values())
+        market_p = {k: v / overround for k, v in inv.items()} if overround > 0 else {}
+
         out = {}
         for k in ('home', 'draw', 'away'):
-            if k not in odds or odds[k] is None:
+            if not odds.get(k):
                 continue
             edge = (model_p[k] * odds[k] - 1) * 100
+            mkt = market_p.get(k)
+            beats_market = (mkt is None) or (model_p[k] > mkt)
             out[k] = {
                 'odds': odds[k],
                 'model_prob': round(model_p[k] * 100, 1),
                 'implied_prob': round(100 / odds[k], 1),
+                'market_prob': round(mkt * 100, 1) if mkt is not None else None,
                 'edge_pct': round(edge, 1),
-                'is_value': edge >= min_edge,
+                'is_value': bool(edge >= min_edge and beats_market and not estimated),
             }
         return out
+
+    # ------------------------------------------------------------- persist
 
     def save(self, path: str):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -151,4 +254,11 @@ class PoissonPredictor:
     @classmethod
     def load(cls, path: str) -> 'PoissonPredictor':
         with open(path, 'rb') as f:
-            return pickle.load(f)
+            obj = pickle.load(f)
+        # Back-compat: models pickled before these attributes existed.
+        for attr, default in (('baseline_attack', 0.0), ('baseline_defense', 0.0),
+                              ('half_life_days', 180.0), ('n_matches', 0),
+                              ('effective_n', 0.0), ('trained_through', None)):
+            if not hasattr(obj, attr):
+                setattr(obj, attr, default)
+        return obj

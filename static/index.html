@@ -412,6 +412,9 @@ function renderFixture(f, i) {
   const wp = p.win_probs;
   const winner = wp.home >= wp.draw && wp.home >= wp.away ? 'home'
                : wp.away >= wp.draw ? 'away' : 'draw';
+  const estNote = f.estimated
+    ? `<div style="font-size:11px;color:var(--yellow);margin:-2px 0 8px;">\u2248 Estimated \u2014 ${(f.unknown_teams||[]).join(', ')} not in training data (promoted/new side, or a name mismatch to fix in TEAM_ALIASES)</div>`
+    : '';
   const vbets = f.value_bets || {};
   const valueBadges = ['home','draw','away'].map(k => {
     if (!vbets[k]) return '';
@@ -424,6 +427,7 @@ function renderFixture(f, i) {
       <div class="teams">${f.home} <span class="vs">vs</span> ${f.away}</div>
       <div class="kickoff">${fmtTime(f.commence_time)}</div>
     </div>
+    ${estNote}
     <div class="probs">
       <div class="prob ${winner==='home'?'favored':''}"><div class="lbl">Home</div><div class="val">${wp.home}%</div></div>
       <div class="prob ${winner==='draw'?'favored':''}"><div class="lbl">Draw</div><div class="val">${wp.draw}%</div></div>
@@ -463,7 +467,7 @@ function renderValueTable(vb, odds) {
     ${['home','draw','away'].filter(k => vb[k]).map(k => `
       <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border);">
         <span>${k.toUpperCase()} @ ${vb[k].odds}</span>
-        <span>Model ${vb[k].model_prob}% · Edge <b style="color:${vb[k].is_value?'var(--green)':'var(--muted)'}">${vb[k].edge_pct>0?'+':''}${vb[k].edge_pct}%</b></span>
+        <span>Model ${vb[k].model_prob}%${vb[k].market_prob!=null?' · Mkt '+vb[k].market_prob+'%':''} · Edge <b style="color:${vb[k].is_value?'var(--green)':'var(--muted)'}">${vb[k].edge_pct>0?'+':''}${vb[k].edge_pct}%</b></span>
       </div>`).join('')}
   </div>`;
 }

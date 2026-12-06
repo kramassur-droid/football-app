@@ -102,12 +102,18 @@ def fixtures(league: str):
             'home_raw': fx['home_raw'], 'away_raw': fx['away_raw'],
         }
         try:
-            pred = model.predict_match(fx['home'], fx['away'])
+            # allow_unknown=True -> promoted / newly-added sides get a
+            # conservative estimate (flagged) rather than erroring out.
+            pred = model.predict_match(fx['home'], fx['away'], allow_unknown=True)
             item['prediction'] = pred
+            if pred.get('estimated'):
+                item['estimated'] = True
+                item['unknown_teams'] = pred.get('unknown_teams', [])
             if all(fx['odds'].get(k) for k in ('home', 'draw', 'away')):
-                item['value_bets'] = model.value_bets(fx['home'], fx['away'], fx['odds'])
-        except ValueError as e:
-            item['error'] = str(e)  # Team not recognised
+                item['value_bets'] = model.value_bets(
+                    fx['home'], fx['away'], fx['odds'], allow_unknown=True)
+        except Exception as e:
+            item['error'] = str(e)
         out.append(item)
 
     # Sort by kickoff time

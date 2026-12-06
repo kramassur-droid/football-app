@@ -33,7 +33,9 @@ def train_all(n_seasons: int = 3):
         model = PoissonPredictor(use_dixon_coles=True).fit(df, league=code)
         path = MODELS_DIR / f"{code}.pkl"
         model.save(str(path))
-        print(f"  Saved {path.name}  |  home_adv={model.home_advantage:.3f}  rho={model.rho:.3f}")
+        print(f"  Saved {path.name}  |  home_adv={model.home_advantage:.3f}  "
+              f"rho={model.rho:.3f}  eff_n={model.effective_n:.0f}/{model.n_matches}  "
+              f"through={model.trained_through}")
         results.append((code, len(df)))
 
     print(f"\nTrained {len(results)} leagues.")

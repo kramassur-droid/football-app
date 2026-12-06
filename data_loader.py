@@ -71,17 +71,18 @@ def download_league(league_code: str, n_seasons: int = 3,
                 print(f"  Skipped {league_code} {season}: {e}")
                 continue
 
-        cols = ['HomeTeam', 'AwayTeam', 'FTHG', 'FTAG']
-        if not all(c in df.columns for c in cols):
+        req = ['HomeTeam', 'AwayTeam', 'FTHG', 'FTAG']
+        if not all(c in df.columns for c in req):
             continue
-        df = df[cols].dropna()
+        keep = (['Date'] if 'Date' in df.columns else []) + req
+        df = df[keep].dropna(subset=req)
         df['FTHG'] = df['FTHG'].astype(int)
         df['FTAG'] = df['FTAG'].astype(int)
         df['League'] = league_code
         dfs.append(df)
 
     if not dfs:
-        return pd.DataFrame(columns=['HomeTeam', 'AwayTeam', 'FTHG', 'FTAG', 'League'])
+        return pd.DataFrame(columns=['Date', 'HomeTeam', 'AwayTeam', 'FTHG', 'FTAG', 'League'])
     return pd.concat(dfs, ignore_index=True)
 
 
