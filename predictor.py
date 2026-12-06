@@ -28,12 +28,14 @@ from scipy.stats import poisson
 class PoissonPredictor:
     """Dixon-Coles (1997) extension of the basic Poisson goals model."""
 
-    def __init__(self, use_dixon_coles: bool = True, half_life_days: Optional[float] = 180.0):
+    def __init__(self, use_dixon_coles: bool = True, half_life_days: Optional[float] = 365.0):
         self.use_dixon_coles = use_dixon_coles
         # Half-life of a result's influence, in days. A match this old counts
-        # half as much as a match played today. 180 days (~half a season)
-        # keeps the current season dominant while still using prior seasons
-        # with diminishing weight. Set to None to disable time weighting.
+        # half as much as a match played today. 365 days was chosen by a
+        # walk-forward backtest (RPS) over 5k+ matches in the top 5 European
+        # leagues: it beat equal-weight and shorter half-lives (120d/75d
+        # actively hurt, because top-flight team strength is fairly
+        # persistent). Set to None to disable time weighting.
         self.half_life_days = half_life_days
         self.team_params: Dict[str, Dict[str, float]] = {}
         self.home_advantage = 0.3
@@ -257,7 +259,7 @@ class PoissonPredictor:
             obj = pickle.load(f)
         # Back-compat: models pickled before these attributes existed.
         for attr, default in (('baseline_attack', 0.0), ('baseline_defense', 0.0),
-                              ('half_life_days', 180.0), ('n_matches', 0),
+                              ('half_life_days', 365.0), ('n_matches', 0),
                               ('effective_n', 0.0), ('trained_through', None)):
             if not hasattr(obj, attr):
                 setattr(obj, attr, default)

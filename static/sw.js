@@ -1,4 +1,4 @@
-const CACHE = 'footy-v2';
+const CACHE = 'footy-v3';
 const SHELL = ['/', '/manifest.json', '/static/icon.svg'];
 
 self.addEventListener('install', e => {

@@ -56,7 +56,10 @@ def leagues():
     out = []
     for code, info in LEAGUES.items():
         if (MODELS_DIR / f"{code}.pkl").exists():
-            out.append({'code': code, 'name': info['name'], 'odds_key': info['odds_key']})
+            out.append({'code': code, 'name': info['name'],
+                        'odds_key': info.get('odds_key'),
+                        'group': info.get('group', 'Other'),
+                        'live': bool(info.get('odds_key'))})
     return {'leagues': out, 'odds_configured': odds_client.is_configured}
 
 

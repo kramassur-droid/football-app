@@ -1,8 +1,8 @@
 # Footy Predict
 
-A personal football prediction app — Poisson/Dixon-Coles model, live bookmaker odds, value bet detection, installable on your phone as a PWA.
+A personal football prediction app — a recency-weighted Dixon-Coles (Poisson) model, live bookmaker odds, value-bet detection, installable on your phone as a PWA.
 
-Covers 16 leagues: Premier League, Championship, La Liga (1 & 2), Bundesliga (1 & 2), Serie A & B, Ligue 1 & 2, Eredivisie, Belgian Pro League, Primeira Liga, Super Lig, Greek Super League, Scottish Premiership.
+Covers **30 leagues** across Europe and worldwide: Premier League, Championship, League One & Two, La Liga (1 & 2), Bundesliga (1 & 2), Serie A & B, Ligue 1 & 2, Eredivisie, Belgian Pro League, Primeira Liga, Super Lig, Greek Super League, Scottish Premiership, plus MLS, Brazil Série A, Argentina Primera, Liga MX, J1 League, Allsvenskan, Eliteserien, Danish Superliga, Austrian Bundesliga, Swiss Super League, Ekstraklasa and League of Ireland.
 
 ---
 
@@ -94,22 +94,28 @@ Dixon-Coles (1997) extension of Poisson:
 - Each team has an **attack** parameter (how many goals it scores) and **defense** parameter (how many it concedes).
 - Expected home goals: `exp(attack_home + defense_away + home_advantage)`.
 - Dixon-Coles correction adjusts low-scoring outcomes (0-0, 1-0, 0-1, 1-1) which are correlated in reality.
-- Fitted by maximum likelihood on ~3 seasons of historical match results.
+- **Recency weighting**: each historical match is weighted by `exp(-ln2 * age_days / half_life)`, so recent form counts more than old results. The half-life default (**365 days**) was chosen by a walk-forward backtest (RPS) over 5,000+ matches in the top-5 European leagues — it beat equal weighting; shorter half-lives (75–120 days) made predictions *worse*, because top-flight team strength is fairly persistent. Tune via `PoissonPredictor(half_life_days=...)`.
+- **New / promoted teams** not in the training window get a conservative below-average profile (flagged `estimated`) instead of erroring, so their fixtures still get a prediction.
+- Fitted by weighted maximum likelihood on ~3 seasons of historical results.
 
-Realistic accuracy on 1X2 outcomes: **52–58%**. Bookmakers typically hit ~55%. Anyone claiming 80%+ is cherry-picking.
+Realistic accuracy on 1X2 outcomes: **52–58%**. Bookmakers typically hit ~55% (backtest RPS: model ~0.201 vs market ~0.193). Anyone claiming 80%+ is cherry-picking.
 
 ### Value bets
 For every match, the app:
 1. Fetches best available bookmaker decimal odds across UK/EU books.
-2. Converts odds to implied probability (`1/odds`).
-3. Compares to model probability.
-4. Flags any outcome where `model_prob × odds > 1.03` as value (+3% edge).
+2. De-vigs the three 1X2 odds into a fair market-consensus probability (overround removed).
+3. Compares the model probability to both the price and the consensus.
+4. Flags an outcome as value only when it has a positive edge at the best price (`model_prob × odds > 1.03`) **and** the model rates it above the de-vigged market — this removes false positives from a single generous bookmaker quote. Estimated (new-team) fixtures are never flagged.
 
 A positive edge means you'd expect to profit over many bets at those odds — **over many bets**. Any individual bet is still a coin flip with variance. This is an analytical tool, not a money printer.
 
 ### Data sources
-- **Historical results**: football-data.co.uk (free CSVs, ~20 leagues back to 1993).
-- **Live fixtures & odds**: The Odds API (free tier 500 req/month — that's ~16 requests per league per month if you refresh once daily, fine for 16 leagues at a weekly refresh).
+Historical results are merged and de-duplicated from **three** sources (so no single site is a point of failure, and coverage is wider):
+- **football-data.co.uk main CSVs** — freshest source for the European leagues (updated within hours of each match). Primary.
+- **football-data.co.uk "new" extra files** — one CSV per non-European league (MLS, Liga MX, Brazil, Argentina, J-League, Scandinavia...). Best-effort: skipped silently if unavailable.
+- **GitHub mirror** (xgabora/Club-Football-Match-Data) — a single consolidated CSV (2000→present for Europe) for extra history, redundancy and fallback.
+
+**Live fixtures & odds**: The Odds API (free tier 500 req/month). With 30 leagues, be mindful of the "Build from all leagues" acca button — it queries every league at once. A per-league refresh stays well within quota.
 
 ---
 

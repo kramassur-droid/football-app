@@ -167,7 +167,18 @@ async function init() {
     $('#fixtures-list').innerHTML = '<div class="empty">No models found.<br>Run <code>python train.py</code> first.</div>';
     return;
   }
-  sel.innerHTML = r.leagues.map(l => `<option value="${l.code}">${l.name}</option>`).join('');
+  const groupOrder = [];
+  const byGroup = {};
+  for (const l of r.leagues) {
+    const g = l.group || 'Other';
+    if (!byGroup[g]) { byGroup[g] = []; groupOrder.push(g); }
+    byGroup[g].push(l);
+  }
+  sel.innerHTML = groupOrder.map(g =>
+    `<optgroup label="${g}">` +
+    byGroup[g].map(l => `<option value="${l.code}">${l.name}</option>`).join('') +
+    `</optgroup>`
+  ).join('');
   sel.addEventListener('change', () => { currentLeague = sel.value; loadFixtures(); loadTeams(); });
   currentLeague = sel.value;
 
