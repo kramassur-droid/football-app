@@ -5,6 +5,7 @@ Endpoints:
   GET /api/fixtures?league=E0      -> upcoming fixtures with odds + predictions
   GET /api/predict/{league}/{home}/{away}  -> single match prediction
   GET /api/teams/{league}          -> list teams known to the model
+  GET /api/candidates?leagues=all  -> flat market list across leagues (Builder)
 
 Static files:
   /                                -> serves static/index.html (the PWA)
@@ -23,7 +24,7 @@ from fastapi.responses import FileResponse
 from predictor import PoissonPredictor
 from data_loader import LEAGUES
 from odds_client import OddsClient
-from acca_builder import propose_accas
+from acca_builder import propose_accas, _extract_markets
 
 BASE = Path(__file__).parent
 MODELS_DIR = BASE / 'models'
@@ -182,6 +183,71 @@ def accas(league: str, max_legs: int = 5, days: int = 3, target_legs: Optional[i
         'target_legs': target_legs,
         'accas': proposals,
     }
+
+
+@app.get("/api/candidates")
+def candidates(leagues: str = "all", days: int = 7):
+    """Flat list of every candidate bet (market) across one or more leagues,
+    for the Builder to filter and assemble client-side.
+
+    Parameters:
+        leagues: "all", or a comma-separated list of league codes (e.g. "E0,SP1").
+        days:    only fixtures kicking off within the next N days (default 7).
+
+    Each candidate carries league, match, kickoff, market, model probability,
+    odds (real bookmaker price for 1X2; model-derived fair price for O/U & BTTS,
+    flagged via odds_source), and edge. Odds responses are cached server-side,
+    so repeated Builder runs don't spend extra Odds-API quota.
+    """
+    if not odds_client.is_configured:
+        raise HTTPException(503, "ODDS_API_KEY not configured on server")
+
+    if leagues.strip().lower() == "all":
+        codes = [c for c in LEAGUES if (MODELS_DIR / f"{c}.pkl").exists()]
+    else:
+        codes = [c.strip() for c in leagues.split(",")
+                 if c.strip() in LEAGUES and (MODELS_DIR / f"{c.strip()}.pkl").exists()]
+
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone.utc)
+    cutoff = now + timedelta(days=days)
+
+    out = []
+    considered = 0
+    for code in codes:
+        sport_key = LEAGUES[code].get('odds_key')
+        if not sport_key:
+            continue
+        try:
+            model = get_model(code)
+        except HTTPException:
+            continue
+        raw = odds_client.fixtures_with_odds(sport_key)
+        for fx in raw:
+            try:
+                kickoff = datetime.fromisoformat(fx['commence_time'].replace('Z', '+00:00'))
+            except (ValueError, KeyError):
+                continue
+            if kickoff < now or kickoff > cutoff:
+                continue
+            try:
+                pred = model.predict_match(fx['home'], fx['away'], allow_unknown=True)
+            except Exception:
+                continue
+            considered += 1
+            bundle = {'home': fx['home'], 'away': fx['away'],
+                      'commence_time': fx['commence_time'],
+                      'odds': fx.get('odds') or {}, 'prediction': pred}
+            for m in _extract_markets(bundle):
+                m['league'] = code
+                m['league_name'] = LEAGUES[code]['name']
+                m['estimated'] = bool(pred.get('estimated'))
+                out.append(m)
+
+    out.sort(key=lambda x: x['commence_time'])
+    return {'leagues': codes, 'days': days,
+            'fixtures_considered': considered,
+            'count': len(out), 'candidates': out}
 
 
 # --- Static / PWA ---

@@ -36,7 +36,8 @@ def _extract_markets(fixture: Dict) -> List[Dict]:
 
     markets = []
 
-    def add(key: str, desc: str, prob_pct: float, odds_val: Optional[float]):
+    def add(key: str, desc: str, prob_pct: float, odds_val: Optional[float],
+            source: str = 'book'):
         if odds_val is None or odds_val <= 1.0:
             return
         prob = prob_pct / 100
@@ -50,9 +51,10 @@ def _extract_markets(fixture: Dict) -> List[Dict]:
             'model_prob': round(prob_pct, 1),
             'odds': round(odds_val, 2),
             'edge_pct': round(edge, 1),
+            'odds_source': source,  # 'book' = real bookmaker price, 'model' = model-derived fair price
         })
 
-    # 1X2 — we have odds for these directly
+    # 1X2 — we have real bookmaker odds for these directly
     add('home',  f"{home} to win",            p['win_probs']['home'],  odds.get('home'))
     add('draw',  "Draw",                       p['win_probs']['draw'],  odds.get('draw'))
     add('away',  f"{away} to win",            p['win_probs']['away'],  odds.get('away'))
@@ -65,10 +67,10 @@ def _extract_markets(fixture: Dict) -> List[Dict]:
             return None
         return round(1 / ((prob_pct / 100) * (1 + margin)), 2)
 
-    add('over_2_5',  "Over 2.5 goals",  p['goals']['over_2_5'],  fair_odds(p['goals']['over_2_5']))
-    add('under_2_5', "Under 2.5 goals", p['goals']['under_2_5'], fair_odds(p['goals']['under_2_5']))
-    add('btts_yes',  "Both teams score",     p['btts']['yes'], fair_odds(p['btts']['yes']))
-    add('btts_no',   "Clean sheet either side", p['btts']['no'],  fair_odds(p['btts']['no']))
+    add('over_2_5',  "Over 2.5 goals",  p['goals']['over_2_5'],  fair_odds(p['goals']['over_2_5']), 'model')
+    add('under_2_5', "Under 2.5 goals", p['goals']['under_2_5'], fair_odds(p['goals']['under_2_5']), 'model')
+    add('btts_yes',  "Both teams score",     p['btts']['yes'], fair_odds(p['btts']['yes']), 'model')
+    add('btts_no',   "Clean sheet either side", p['btts']['no'],  fair_odds(p['btts']['no']), 'model')
 
     return markets
 

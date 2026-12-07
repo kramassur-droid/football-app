@@ -6,11 +6,19 @@ Set env var ODDS_API_KEY before starting the backend.
 from __future__ import annotations
 
 import os
+import time
 from typing import Dict, List, Optional
 
 import requests
 
 BASE_URL = "https://api.the-odds-api.com/v4"
+
+# Simple in-process cache of odds responses, keyed by sport_key. Repeated
+# league switches, the all-leagues view and the acca Builder all reuse these
+# instead of spending another request against the free 500/month quota.
+# TTL is configurable; default 3 hours.
+_ODDS_CACHE: Dict[str, tuple] = {}
+_ODDS_TTL = float(os.getenv('ODDS_CACHE_TTL_SECONDS', '10800'))
 
 # Map Odds-API team names -> football-data.co.uk team names.
 # These two sources disagree on spelling for some teams; patch the common ones.
@@ -70,6 +78,10 @@ class OddsClient:
         """
         if not self.api_key:
             return []
+        cache_key = f"{sport_key}|{regions}|{markets}"
+        hit = _ODDS_CACHE.get(cache_key)
+        if hit and (time.time() - hit[0]) < _ODDS_TTL:
+            return hit[1]
         url = f"{BASE_URL}/sports/{sport_key}/odds"
         params = {
             'apiKey': self.api_key,
@@ -81,6 +93,7 @@ class OddsClient:
         try:
             r = requests.get(url, params=params, timeout=20)
             if r.status_code == 404:
+                _ODDS_CACHE[cache_key] = (time.time(), [])
                 return []
             r.raise_for_status()
         except Exception as e:
@@ -118,4 +131,5 @@ class OddsClient:
                 'commence_time': event['commence_time'],
                 'odds': best,
             })
+        _ODDS_CACHE[cache_key] = (time.time(), out)
         return out
