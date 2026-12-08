@@ -48,6 +48,7 @@ class PoissonPredictor:
         self.n_matches = 0
         self.effective_n = 0.0
         self.trained_through: Optional[str] = None
+        self.matches = pd.DataFrame(columns=['Date', 'HomeTeam', 'AwayTeam', 'FTHG', 'FTAG'])
 
     # ------------------------------------------------------------------ fit
 
@@ -116,6 +117,13 @@ class PoissonPredictor:
 
         self.n_matches = int(len(df))
         self.effective_n = float(np.sum(weights))
+        # Keep the cleaned match list for stats views (standings, form, H2H).
+        try:
+            mt = df[['Date', 'HomeTeam', 'AwayTeam', 'FTHG', 'FTAG']].copy()
+            mt['Date'] = pd.to_datetime(mt['Date'], errors='coerce')
+            self.matches = mt
+        except Exception:
+            self.matches = pd.DataFrame(columns=['Date', 'HomeTeam', 'AwayTeam', 'FTHG', 'FTAG'])
         return self
 
     @staticmethod
@@ -174,7 +182,11 @@ class PoissonPredictor:
         goals_grid = np.add.outer(np.arange(max_goals+1), np.arange(max_goals+1))
         over_2_5 = float(m[goals_grid > 2].sum())
         under_2_5 = float(m[goals_grid <= 2].sum())
+        over_1_5 = float(m[goals_grid > 1].sum())
+        over_3_5 = float(m[goals_grid > 3].sum())
         btts_yes = float(m[1:, 1:].sum())
+        cs_home = float(m[:, 0].sum())   # away team fails to score
+        cs_away = float(m[0, :].sum())   # home team fails to score
 
         flat = sorted(
             [(float(m[i, j]), f"{i}-{j}") for i in range(max_goals + 1)
@@ -192,12 +204,25 @@ class PoissonPredictor:
                 'away': round(away_win * 100, 1),
             },
             'goals': {
+                'over_1_5': round(over_1_5 * 100, 1),
+                'under_1_5': round((1 - over_1_5) * 100, 1),
                 'over_2_5': round(over_2_5 * 100, 1),
                 'under_2_5': round(under_2_5 * 100, 1),
+                'over_3_5': round(over_3_5 * 100, 1),
+                'under_3_5': round((1 - over_3_5) * 100, 1),
             },
             'btts': {
                 'yes': round(btts_yes * 100, 1),
                 'no': round((1 - btts_yes) * 100, 1),
+            },
+            'double_chance': {
+                'home_or_draw': round((home_win + draw) * 100, 1),
+                'home_or_away': round((home_win + away_win) * 100, 1),
+                'draw_or_away': round((draw + away_win) * 100, 1),
+            },
+            'clean_sheet': {
+                'home': round(cs_home * 100, 1),
+                'away': round(cs_away * 100, 1),
             },
             'top_scorelines': top,
         }
@@ -246,6 +271,103 @@ class PoissonPredictor:
             }
         return out
 
+    # --------------------------------------------------------------- stats
+
+    def team_form(self, team: str, n: int = 5) -> List[Dict]:
+        """Most-recent-first list of a team's last n results (W/D/L + goals)."""
+        df = getattr(self, 'matches', None)
+        if df is None or not len(df):
+            return []
+        rows = df[(df['HomeTeam'] == team) | (df['AwayTeam'] == team)].sort_values('Date').tail(n)
+        out = []
+        for _, r in rows.iterrows():
+            home = r['HomeTeam'] == team
+            gf = int(r['FTHG'] if home else r['FTAG'])
+            ga = int(r['FTAG'] if home else r['FTHG'])
+            res = 'W' if gf > ga else ('L' if gf < ga else 'D')
+            out.append({
+                'opp': r['AwayTeam'] if home else r['HomeTeam'],
+                'ha': 'H' if home else 'A',
+                'gf': gf, 'ga': ga, 'res': res,
+            })
+        return out[::-1]
+
+    def head_to_head(self, home: str, away: str, n: int = 6) -> List[Dict]:
+        """Most-recent-first list of recent meetings between two teams."""
+        df = getattr(self, 'matches', None)
+        if df is None or not len(df):
+            return []
+        mask = (((df['HomeTeam'] == home) & (df['AwayTeam'] == away)) |
+                ((df['HomeTeam'] == away) & (df['AwayTeam'] == home)))
+        rows = df[mask].sort_values('Date').tail(n)
+        out = []
+        for _, r in rows.iterrows():
+            d = pd.Timestamp(r['Date'])
+            out.append({
+                'date': str(d.date()) if pd.notna(d) else None,
+                'home': r['HomeTeam'], 'away': r['AwayTeam'],
+                'fthg': int(r['FTHG']), 'ftag': int(r['FTAG']),
+            })
+        return out[::-1]
+
+    def standings(self) -> Dict:
+        """Current-season league table. The season boundary is detected as the
+        start of the latest block of fixtures after the biggest date gap
+        (>30 days), so it works for any league calendar."""
+        df = getattr(self, 'matches', None)
+        if df is None or not len(df):
+            return {'season_from': None, 'table': []}
+        df = df.dropna(subset=['Date']).sort_values('Date')
+        if not len(df):
+            return {'season_from': None, 'table': []}
+        dates = list(df['Date'])
+        season_start = dates[0]
+        for i in range(len(dates) - 1, 0, -1):
+            if (dates[i] - dates[i - 1]).days > 30:
+                season_start = dates[i]
+                break
+        cur = df[df['Date'] >= season_start]
+        tbl: Dict[str, Dict] = {}
+        for _, r in cur.iterrows():
+            h, a = r['HomeTeam'], r['AwayTeam']
+            hg, ag = int(r['FTHG']), int(r['FTAG'])
+            for t in (h, a):
+                tbl.setdefault(t, {'team': t, 'P': 0, 'W': 0, 'D': 0, 'L': 0,
+                                   'GF': 0, 'GA': 0, 'GD': 0, 'Pts': 0})
+            for t, gf, ga in ((h, hg, ag), (a, ag, hg)):
+                e = tbl[t]
+                e['P'] += 1; e['GF'] += gf; e['GA'] += ga; e['GD'] = e['GF'] - e['GA']
+                if gf > ga:
+                    e['W'] += 1; e['Pts'] += 3
+                elif gf < ga:
+                    e['L'] += 1
+                else:
+                    e['D'] += 1; e['Pts'] += 1
+        table = sorted(tbl.values(), key=lambda x: (-x['Pts'], -x['GD'], -x['GF']))
+        for i, row in enumerate(table):
+            row['pos'] = i + 1
+        return {'season_from': str(pd.Timestamp(season_start).date()), 'table': table}
+
+    def rankings(self) -> List[Dict]:
+        """Model-based power ranking: each team's expected goals for / against a
+        league-average opponent on neutral ground, and the resulting rating
+        (expected goal difference)."""
+        if not self.team_params:
+            return []
+        atks = np.array([v['attack'] for v in self.team_params.values()])
+        dfns = np.array([v['defense'] for v in self.team_params.values()])
+        abar = float(atks.mean()); dbar = float(dfns.mean())
+        out = []
+        for t, p in self.team_params.items():
+            gf = float(np.exp(p['attack'] + dbar))
+            ga = float(np.exp(abar + p['defense']))
+            out.append({'team': t, 'exp_gf': round(gf, 2), 'exp_ga': round(ga, 2),
+                        'rating': round(gf - ga, 2)})
+        out.sort(key=lambda x: -x['rating'])
+        for i, o in enumerate(out):
+            o['rank'] = i + 1
+        return out
+
     # ------------------------------------------------------------- persist
 
     def save(self, path: str):
@@ -263,4 +385,6 @@ class PoissonPredictor:
                               ('effective_n', 0.0), ('trained_through', None)):
             if not hasattr(obj, attr):
                 setattr(obj, attr, default)
+        if not hasattr(obj, 'matches') or obj.matches is None:
+            obj.matches = pd.DataFrame(columns=['Date', 'HomeTeam', 'AwayTeam', 'FTHG', 'FTAG'])
         return obj

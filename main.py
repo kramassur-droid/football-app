@@ -6,6 +6,8 @@ Endpoints:
   GET /api/predict/{league}/{home}/{away}  -> single match prediction
   GET /api/teams/{league}          -> list teams known to the model
   GET /api/candidates?leagues=all  -> flat market list across leagues (Builder)
+  GET /api/standings/{league}      -> current-season table
+  GET /api/rankings/{league}       -> model power ranking
 
 Static files:
   /                                -> serves static/index.html (the PWA)
@@ -82,6 +84,8 @@ def predict(league: str, home: str, away: str,
     if odds_h and odds_d and odds_a:
         pred['value_bets'] = model.value_bets(home, away,
                                               {'home': odds_h, 'draw': odds_d, 'away': odds_a})
+    pred['form'] = {'home': model.team_form(home), 'away': model.team_form(away)}
+    pred['h2h'] = model.head_to_head(home, away)
     return pred
 
 
@@ -116,6 +120,9 @@ def fixtures(league: str):
             if all(fx['odds'].get(k) for k in ('home', 'draw', 'away')):
                 item['value_bets'] = model.value_bets(
                     fx['home'], fx['away'], fx['odds'], allow_unknown=True)
+            item['form'] = {'home': model.team_form(fx['home']),
+                            'away': model.team_form(fx['away'])}
+            item['h2h'] = model.head_to_head(fx['home'], fx['away'])
         except Exception as e:
             item['error'] = str(e)
         out.append(item)
@@ -248,6 +255,25 @@ def candidates(leagues: str = "all", days: int = 7):
     return {'leagues': codes, 'days': days,
             'fixtures_considered': considered,
             'count': len(out), 'candidates': out}
+
+
+@app.get("/api/standings/{league}")
+def standings(league: str):
+    """Current-season league table, computed from stored results."""
+    model = get_model(league)
+    data = model.standings()
+    return {'league': league,
+            'league_name': LEAGUES.get(league, {}).get('name', league),
+            **data}
+
+
+@app.get("/api/rankings/{league}")
+def rankings(league: str):
+    """Model-based power ranking (team strength) for a league."""
+    model = get_model(league)
+    return {'league': league,
+            'league_name': LEAGUES.get(league, {}).get('name', league),
+            'ranks': model.rankings()}
 
 
 # --- Static / PWA ---

@@ -91,6 +91,14 @@
   #tab-builder input[type=number] { background: var(--panel-hi); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px; font-size: 14px; }
   .mk { font-size: 12px; color: var(--text); background: var(--panel-hi); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
   .mk input { accent-color: var(--accent); }
+  .formrow { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+  .fbad { width: 20px; height: 20px; border-radius: 5px; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center; color: #06121f; }
+  .fbad.W { background: var(--green); } .fbad.D { background: var(--muted); } .fbad.L { background: var(--red); }
+  .stbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .stbl th, .stbl td { padding: 7px 5px; text-align: center; border-bottom: 1px solid var(--border); }
+  .stbl th { color: var(--muted); font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }
+  .stbl td.name, .stbl th.name { text-align: left; }
+  .stbl td.pts { font-weight: 700; }
 </style>
 </head>
 <body>
@@ -104,6 +112,7 @@
     <div class="tab active" data-tab="fixtures">Upcoming</div>
     <div class="tab" data-tab="accas">Accas</div>
     <div class="tab" data-tab="builder">Builder</div>
+    <div class="tab" data-tab="stats">Stats</div>
     <div class="tab" data-tab="manual">Custom</div>
   </div>
 
@@ -178,6 +187,15 @@
         <label class="mk"><input type="checkbox" value="under_2_5"> Under 2.5</label>
         <label class="mk"><input type="checkbox" value="btts_yes"> BTTS yes</label>
         <label class="mk"><input type="checkbox" value="btts_no"> BTTS no</label>
+        <label class="mk"><input type="checkbox" value="over_1_5"> Over 1.5</label>
+        <label class="mk"><input type="checkbox" value="under_1_5"> Under 1.5</label>
+        <label class="mk"><input type="checkbox" value="over_3_5"> Over 3.5</label>
+        <label class="mk"><input type="checkbox" value="under_3_5"> Under 3.5</label>
+        <label class="mk"><input type="checkbox" value="dc_1x"> Home/Draw</label>
+        <label class="mk"><input type="checkbox" value="dc_x2"> Draw/Away</label>
+        <label class="mk"><input type="checkbox" value="dc_12"> Home/Away</label>
+        <label class="mk"><input type="checkbox" value="cs_home"> Home CS</label>
+        <label class="mk"><input type="checkbox" value="cs_away"> Away CS</label>
       </div>
 
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:12px;">
@@ -192,6 +210,14 @@
 
     <div id="builder-results"><div class="empty">Set your filters and tap <b>Find selections</b>.</div></div>
     <div id="builder-cart"></div>
+  </div>
+
+  <div id="tab-stats" style="display:none;">
+    <div style="display:flex;gap:6px;margin-bottom:12px;">
+      <button class="chip stat-view active" data-v="table" onclick="setStatsView('table')">Table</button>
+      <button class="chip stat-view" data-v="ranks" onclick="setStatsView('ranks')">Power ranks</button>
+    </div>
+    <div id="stats-content"><div class="spinner"></div></div>
   </div>
 </main>
 
@@ -247,9 +273,11 @@ async function init() {
     $('#tab-fixtures').style.display = tab === 'fixtures' ? '' : 'none';
     $('#tab-accas').style.display = tab === 'accas' ? '' : 'none';
     $('#tab-builder').style.display = tab === 'builder' ? '' : 'none';
+    $('#tab-stats').style.display = tab === 'stats' ? '' : 'none';
     $('#tab-manual').style.display = tab === 'manual' ? '' : 'none';
     if (tab === 'accas') loadAccas();
     if (tab === 'builder') initBuilder();
+    if (tab === 'stats') loadStats();
   }));
 }
 
@@ -497,6 +525,9 @@ function renderFixture(f, i) {
   }
   const p = f.prediction;
   const wp = p.win_probs;
+  const g = p.goals || {};
+  const dc = p.double_chance;
+  const cs = p.clean_sheet;
   const winner = wp.home >= wp.draw && wp.home >= wp.away ? 'home'
                : wp.away >= wp.draw ? 'away' : 'draw';
   const estNote = f.estimated
@@ -528,21 +559,33 @@ function renderFixture(f, i) {
     ${valueBadges ? `<div class="value-row"><div class="lbl">Value vs bookies</div>${valueBadges}</div>` : ''}
     <button class="expand-btn" onclick="toggle(${i})">Show details ▾</button>
     <div class="expanded" id="exp-${i}">
+      ${renderFormBlock(f)}
       <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Most likely scorelines</div>
       <div class="scorelines">
         ${p.top_scorelines.map(s => `<div class="scoreline"><div class="score">${s.score}</div><div class="pct">${s.pct}%</div></div>`).join('')}
       </div>
       <div class="markets">
-        <div class="market"><div class="lbl">Goals</div>
-          <div class="row"><span>Over 2.5</span><span>${p.goals.over_2_5}%</span></div>
-          <div class="row"><span>Under 2.5</span><span>${p.goals.under_2_5}%</span></div>
+        <div class="market"><div class="lbl">Goals O/U</div>
+          <div class="row"><span>Over 1.5</span><span>${g.over_1_5 ?? '-'}%</span></div>
+          <div class="row"><span>Over 2.5</span><span>${g.over_2_5 ?? '-'}%</span></div>
+          <div class="row"><span>Over 3.5</span><span>${g.over_3_5 ?? '-'}%</span></div>
         </div>
         <div class="market"><div class="lbl">BTTS</div>
           <div class="row"><span>Yes</span><span>${p.btts.yes}%</span></div>
           <div class="row"><span>No</span><span>${p.btts.no}%</span></div>
         </div>
+        ${dc ? `<div class="market"><div class="lbl">Double chance</div>
+          <div class="row"><span>${f.home} / Draw</span><span>${dc.home_or_draw}%</span></div>
+          <div class="row"><span>Draw / ${f.away}</span><span>${dc.draw_or_away}%</span></div>
+          <div class="row"><span>${f.home} / ${f.away}</span><span>${dc.home_or_away}%</span></div>
+        </div>` : ''}
+        ${cs ? `<div class="market"><div class="lbl">Clean sheet</div>
+          <div class="row"><span>${f.home}</span><span>${cs.home}%</span></div>
+          <div class="row"><span>${f.away}</span><span>${cs.away}%</span></div>
+        </div>` : ''}
       </div>
       ${renderValueTable(vbets, f.odds)}
+      ${renderH2H(f)}
     </div>
   </div>`;
 }
@@ -579,7 +622,7 @@ async function manualPredict() {
       home, away, home_raw: home, away_raw: away,
       commence_time: new Date().toISOString(),
       odds: { home: +oh || null, draw: +od || null, away: +oa || null },
-      prediction: p, value_bets: vbets
+      prediction: p, value_bets: vbets, form: p.form, h2h: p.h2h
     }, 'm');
   } catch(e) {
     $('#manual-result').innerHTML = `<div class="error">${e.message}</div>`;
@@ -708,6 +751,70 @@ function renderBuilderCart() {
       <div><div style="color:var(--muted);">Edge</div><div style="font-size:15px;font-weight:700;margin-top:2px;color:${edgeCol};">${edge>0?'+':''}${edge.toFixed(1)}%</div></div>
     </div>
     <div style="font-size:12px;color:var(--muted);margin-top:8px;">\u00a310 \u2192 \u00a3${(10*odds).toFixed(2)} if all land${hasModel ? ' \u00b7 includes model-estimated odds (O/U &amp; BTTS)' : ''}</div>
+  </div>`;
+}
+
+// ---- Stats (table + power ranks) ----
+let statsView = 'table';
+function setStatsView(v) {
+  statsView = v;
+  document.querySelectorAll('.stat-view').forEach(c => c.classList.toggle('active', c.dataset.v === v));
+  loadStats();
+}
+async function loadStats() {
+  const el = $('#stats-content');
+  if (currentLeague === '__all__') {
+    el.innerHTML = '<div class="empty">Pick a specific league from the top dropdown to see its table and rankings.</div>';
+    return;
+  }
+  el.innerHTML = '<div class="spinner"></div>';
+  try {
+    if (statsView === 'table') {
+      renderStandings(await fetch(`${API}/api/standings/${currentLeague}`).then(r => r.json()));
+    } else {
+      renderRankings(await fetch(`${API}/api/rankings/${currentLeague}`).then(r => r.json()));
+    }
+  } catch(e) {
+    el.innerHTML = `<div class="error">Could not load stats: ${e.message}</div>`;
+  }
+}
+function renderStandings(d) {
+  const t = d.table || [];
+  if (!t.length) { $('#stats-content').innerHTML = '<div class="empty">No current-season results for this league yet.</div>'; return; }
+  $('#stats-content').innerHTML =
+    `<div style="font-size:12px;color:var(--muted);margin-bottom:8px;">${d.league_name} \u2014 season from ${d.season_from || '?'}</div>
+    <table class="stbl"><thead><tr><th>#</th><th class="name">Team</th><th>P</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th>GD</th><th>Pts</th></tr></thead><tbody>
+    ${t.map(r => `<tr><td>${r.pos}</td><td class="name">${r.team}</td><td>${r.P}</td><td>${r.W}</td><td>${r.D}</td><td>${r.L}</td><td>${r.GF}</td><td>${r.GA}</td><td>${r.GD>0?'+':''}${r.GD}</td><td class="pts">${r.Pts}</td></tr>`).join('')}
+    </tbody></table>`;
+}
+function renderRankings(d) {
+  const r = d.ranks || [];
+  if (!r.length) { $('#stats-content').innerHTML = '<div class="empty">No ranking available for this league.</div>'; return; }
+  $('#stats-content').innerHTML =
+    `<div style="font-size:12px;color:var(--muted);margin-bottom:8px;">${d.league_name} \u2014 model strength (expected goal difference vs an average team)</div>
+    <table class="stbl"><thead><tr><th>#</th><th class="name">Team</th><th>xGF</th><th>xGA</th><th>Rating</th></tr></thead><tbody>
+    ${r.map(x => `<tr><td>${x.rank}</td><td class="name">${x.team}</td><td>${x.exp_gf.toFixed(2)}</td><td>${x.exp_ga.toFixed(2)}</td><td class="pts" style="color:${x.rating>=0?'var(--green)':'var(--red)'};">${x.rating>0?'+':''}${x.rating.toFixed(2)}</td></tr>`).join('')}
+    </tbody></table>`;
+}
+
+// ---- Form + H2H blocks for fixture detail ----
+function renderFormStr(arr) {
+  if (!arr || !arr.length) return '<span style="color:var(--muted);font-size:12px;">no recent data</span>';
+  return `<div class="formrow">${arr.map(x => `<div class="fbad ${x.res}" title="${x.ha} v ${x.opp} ${x.gf}-${x.ga}">${x.res}</div>`).join('')}</div>`;
+}
+function renderFormBlock(f) {
+  if (!f.form) return '';
+  return `<div style="margin-bottom:12px;">
+    <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">Recent form (newest first)</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;"><span style="font-size:12px;">${f.home}</span>${renderFormStr(f.form.home)}</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;"><span style="font-size:12px;">${f.away}</span>${renderFormStr(f.form.away)}</div>
+  </div>`;
+}
+function renderH2H(f) {
+  if (!f.h2h || !f.h2h.length) return '';
+  return `<div style="margin-top:12px;">
+    <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">Head-to-head (recent)</div>
+    ${f.h2h.map(m => `<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;border-bottom:1px solid var(--border);"><span>${m.home} ${m.fthg}\u2013${m.ftag} ${m.away}</span><span style="color:var(--muted);">${m.date||''}</span></div>`).join('')}
   </div>`;
 }
 

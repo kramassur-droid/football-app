@@ -71,6 +71,18 @@ def _extract_markets(fixture: Dict) -> List[Dict]:
     add('under_2_5', "Under 2.5 goals", p['goals']['under_2_5'], fair_odds(p['goals']['under_2_5']), 'model')
     add('btts_yes',  "Both teams score",     p['btts']['yes'], fair_odds(p['btts']['yes']), 'model')
     add('btts_no',   "Clean sheet either side", p['btts']['no'],  fair_odds(p['btts']['no']), 'model')
+    g = p['goals']
+    add('over_1_5',  "Over 1.5 goals",  g.get('over_1_5', 0),  fair_odds(g.get('over_1_5', 0)), 'model')
+    add('under_1_5', "Under 1.5 goals", g.get('under_1_5', 0), fair_odds(g.get('under_1_5', 0)), 'model')
+    add('over_3_5',  "Over 3.5 goals",  g.get('over_3_5', 0),  fair_odds(g.get('over_3_5', 0)), 'model')
+    add('under_3_5', "Under 3.5 goals", g.get('under_3_5', 0), fair_odds(g.get('under_3_5', 0)), 'model')
+    dc = p.get('double_chance', {})
+    add('dc_1x', f"{home} or draw",      dc.get('home_or_draw', 0), fair_odds(dc.get('home_or_draw', 0)), 'model')
+    add('dc_x2', f"Draw or {away}",      dc.get('draw_or_away', 0), fair_odds(dc.get('draw_or_away', 0)), 'model')
+    add('dc_12', f"{home} or {away}",    dc.get('home_or_away', 0), fair_odds(dc.get('home_or_away', 0)), 'model')
+    cs = p.get('clean_sheet', {})
+    add('cs_home', f"{home} clean sheet", cs.get('home', 0), fair_odds(cs.get('home', 0)), 'model')
+    add('cs_away', f"{away} clean sheet", cs.get('away', 0), fair_odds(cs.get('away', 0)), 'model')
 
     return markets
 
