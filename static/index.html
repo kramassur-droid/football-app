@@ -146,6 +146,8 @@
 
   <div id="tab-manual" style="display:none;">
     <div class="manual">
+      <label style="font-size:12px;color:var(--muted);">League</label>
+      <select id="m-league" onchange="loadManualTeams()"></select>
       <label style="font-size:12px;color:var(--muted);">Home team</label>
       <select id="m-home"></select>
       <label style="font-size:12px;color:var(--muted);">Away team</label>
@@ -213,6 +215,7 @@
   </div>
 
   <div id="tab-stats" style="display:none;">
+    <select id="s-league" class="league-select" style="margin:0 0 12px;" onchange="loadStats()"></select>
     <div style="display:flex;gap:6px;margin-bottom:12px;">
       <button class="chip stat-view active" data-v="table" onclick="setStatsView('table')">Table</button>
       <button class="chip stat-view" data-v="ranks" onclick="setStatsView('ranks')">Power ranks</button>
@@ -255,15 +258,22 @@ async function init() {
     byGroup[g].map(l => `<option value="${l.code}">${l.name}</option>`).join('') +
     `</optgroup>`
   ).join('');
-  sel.addEventListener('change', () => { currentLeague = sel.value; loadFixtures(); loadTeams(); });
-  currentLeague = sel.value;
+  sel.addEventListener('change', () => { currentLeague = sel.value; loadFixtures(); });
+  currentLeague = r.leagues[0].code;   // default to a real league, not "All"
+  sel.value = currentLeague;
+
+  // Custom and Stats are per-league, so give them their own pickers that work
+  // no matter what the top dropdown is set to.
+  const lopts = leagueOptionsHTML();
+  $('#m-league').innerHTML = lopts; $('#m-league').value = currentLeague;
+  $('#s-league').innerHTML = lopts; $('#s-league').value = currentLeague;
 
   if (!r.odds_configured) {
-    $('#fixtures-list').innerHTML = '<div class="error">ODDS_API_KEY not set on server. Upcoming fixtures unavailable. Use "Custom match" tab to predict manually.</div>';
+    $('#fixtures-list').innerHTML = '<div class="error">ODDS_API_KEY not set on server. Upcoming fixtures unavailable. Use the "Custom" tab to predict manually.</div>';
   } else {
     loadFixtures();
   }
-  loadTeams();
+  loadManualTeams();
 
   // Tab switching
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
@@ -308,7 +318,7 @@ function targetLegsQS() {
 
 async function loadAccas() {
   $('#accas-content').innerHTML = '<div class="spinner"></div>';
-  const allLeagues = $('#acca-all-leagues').checked;
+  const allLeagues = $('#acca-all-leagues').checked || currentLeague === '__all__';
   try {
     if (allLeagues) {
       await loadAccasAllLeagues();
@@ -494,10 +504,17 @@ async function loadAllFixtures() {
   }
 }
 
-async function loadTeams() {
-  if (currentLeague === '__all__') return;
+function leagueOptionsHTML() {
+  const order = []; const by = {};
+  for (const l of leaguesData) { const g = l.group || 'Other'; if (!by[g]) { by[g] = []; order.push(g); } by[g].push(l); }
+  return order.map(g => `<optgroup label="${g}">` +
+    by[g].map(l => `<option value="${l.code}">${l.name}</option>`).join('') + `</optgroup>`).join('');
+}
+async function loadManualTeams() {
+  const lg = $('#m-league').value;
+  if (!lg) return;
   try {
-    const r = await fetch(`${API}/api/teams/${currentLeague}`).then(r => r.json());
+    const r = await fetch(`${API}/api/teams/${lg}`).then(r => r.json());
     const opts = r.teams.map(t => `<option>${t}</option>`).join('');
     $('#m-home').innerHTML = opts;
     $('#m-away').innerHTML = opts;
@@ -614,7 +631,7 @@ async function manualPredict() {
   const oh = $('#m-oh').value, od = $('#m-od').value, oa = $('#m-oa').value;
   const qs = (oh && od && oa) ? `?odds_h=${oh}&odds_d=${od}&odds_a=${oa}` : '';
   try {
-    const r = await fetch(`${API}/api/predict/${currentLeague}/${encodeURIComponent(home)}/${encodeURIComponent(away)}${qs}`);
+    const r = await fetch(`${API}/api/predict/${$('#m-league').value}/${encodeURIComponent(home)}/${encodeURIComponent(away)}${qs}`);
     if (!r.ok) throw new Error((await r.json()).detail);
     const p = await r.json();
     const vbets = p.value_bets || {};
@@ -763,16 +780,17 @@ function setStatsView(v) {
 }
 async function loadStats() {
   const el = $('#stats-content');
-  if (currentLeague === '__all__') {
-    el.innerHTML = '<div class="empty">Pick a specific league from the top dropdown to see its table and rankings.</div>';
+  const lg = $('#s-league').value;
+  if (!lg || lg === '__all__') {
+    el.innerHTML = '<div class="empty">Pick a league above to see its table and rankings.</div>';
     return;
   }
   el.innerHTML = '<div class="spinner"></div>';
   try {
     if (statsView === 'table') {
-      renderStandings(await fetch(`${API}/api/standings/${currentLeague}`).then(r => r.json()));
+      renderStandings(await fetch(`${API}/api/standings/${lg}`).then(r => r.json()));
     } else {
-      renderRankings(await fetch(`${API}/api/rankings/${currentLeague}`).then(r => r.json()));
+      renderRankings(await fetch(`${API}/api/rankings/${lg}`).then(r => r.json()));
     }
   } catch(e) {
     el.innerHTML = `<div class="error">Could not load stats: ${e.message}</div>`;
