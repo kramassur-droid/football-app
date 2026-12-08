@@ -158,32 +158,84 @@ def _load_fd_new(code: str, cache_dir: Optional[Path]) -> Optional[pd.DataFrame]
     return _normalize(raw, dayfirst=True)
 
 
+_GH_COLS = ['MatchDate', 'HomeTeam', 'AwayTeam', 'FTHome', 'FTAway']
+
+
+def _ensure_github_split(cache_dir: Path) -> bool:
+    """Split the big consolidated CSV into small per-division files once,
+    streaming row-by-row so peak memory stays low. This matters on small
+    hosts (e.g. Railway Free, 0.5 GB RAM): every league then reads only its
+    own few-hundred-KB file instead of the full 45 MB CSV. Returns True when
+    per-division files are available."""
+    marker = cache_dir / "_gh_split.done"
+    if marker.exists():
+        return True
+    big = cache_dir / "_github_matches.csv"
+    if not big.exists():
+        content = _get(GITHUB_MATCHES, timeout=90)
+        if not content:
+            return False
+        big.write_bytes(content)
+    import csv as _csv
+    handles = {}
+    writers = {}
+    try:
+        with open(big, newline='', encoding='utf-8', errors='replace') as f:
+            reader = _csv.DictReader(f)
+            for row in reader:
+                d = row.get('Division')
+                if not d:
+                    continue
+                w = writers.get(d)
+                if w is None:
+                    fh = open(cache_dir / f"gh_{d}.csv", 'w', newline='', encoding='utf-8')
+                    w = _csv.DictWriter(fh, fieldnames=_GH_COLS)
+                    w.writeheader()
+                    handles[d] = fh
+                    writers[d] = w
+                w.writerow({c: row.get(c, '') for c in _GH_COLS})
+    except Exception as e:
+        print(f"  github split failed: {e}")
+        for fh in handles.values():
+            fh.close()
+        return False
+    for fh in handles.values():
+        fh.close()
+    marker.write_text("ok")
+    try:
+        big.unlink()  # per-division files are enough now; free the space
+    except OSError:
+        pass
+    return True
+
+
 def _load_github(ds_code: str, cache_dir: Optional[Path]) -> Optional[pd.DataFrame]:
-    """Consolidated GitHub dataset, filtered to one division. The 45MB file is
-    downloaded once per run and cached, then reused for every league."""
-    cache = (cache_dir / "_github_matches.csv") if cache_dir else None
-    if cache and cache.exists():
-        path = cache
-    else:
+    """One division from the GitHub dataset, read from its small pre-split
+    per-division file to keep memory low. Without a cache dir, falls back to a
+    direct filtered read of the full CSV."""
+    if cache_dir is None:
         content = _get(GITHUB_MATCHES, timeout=90)
         if not content:
             return None
-        if cache:
-            cache.write_bytes(content)
-            path = cache
-        else:
-            path = io.BytesIO(content)
+        try:
+            raw = pd.read_csv(io.BytesIO(content), encoding='utf-8',
+                              usecols=['Division'] + _GH_COLS)
+        except Exception:
+            return None
+        raw = raw[raw['Division'] == ds_code]
+        return _normalize(raw, dayfirst=False) if len(raw) else None
+
+    if not _ensure_github_split(cache_dir):
+        return None
+    path = cache_dir / f"gh_{ds_code}.csv"
+    if not path.exists():
+        return None
     try:
-        raw = pd.read_csv(path, encoding='utf-8',
-                          usecols=['Division', 'MatchDate', 'HomeTeam', 'AwayTeam',
-                                   'FTHome', 'FTAway'])
+        raw = pd.read_csv(path, encoding='utf-8')
     except Exception as e:
-        print(f"  github read failed: {e}")
+        print(f"  github split read failed {ds_code}: {e}")
         return None
-    raw = raw[raw['Division'] == ds_code]
-    if not len(raw):
-        return None
-    return _normalize(raw, dayfirst=False)
+    return _normalize(raw, dayfirst=False) if len(raw) else None
 
 
 def download_league(code: str, n_seasons: int = 3,
