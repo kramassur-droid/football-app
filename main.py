@@ -296,6 +296,22 @@ def health():
             'odds_configured': odds.is_configured}
 
 
+@app.get("/api/reset")
+def reset_state():
+    """Clear the odds cache + provider quota/exhaustion state (e.g. after a
+    transient rate-limit wrongly flagged a provider). Data is re-fetchable."""
+    from odds_providers import STATE_PATH
+    try:
+        if STATE_PATH.exists():
+            STATE_PATH.unlink()
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+    odds._state = None
+    for p in odds.providers:
+        p.remaining = None
+    return {'ok': True, 'message': 'odds cache and provider state cleared'}
+
+
 @app.get("/api/raw/{name}/{league}")
 def raw_provider(name: str, league: str):
     """Inspect one provider's unparsed response for a league (for verifying

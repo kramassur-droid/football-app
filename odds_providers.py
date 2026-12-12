@@ -36,7 +36,12 @@ def _norm(name: str) -> str:
 
 
 class ProviderExhausted(Exception):
-    """Raised when a provider reports it is out of quota (HTTP 401/429 or remaining<=0)."""
+    """Raised when a provider reports it is out of quota (HTTP 401/403 or remaining<=0)."""
+
+
+class RateLimited(Exception):
+    """Transient per-second/burst rate limit (HTTP 429): back off briefly,
+    do NOT mark the provider exhausted."""
 
 
 class Provider:
@@ -262,14 +267,14 @@ class SharpApiProvider(Provider):
     unverified. Inert until its live schema is confirmed via /api/raw."""
     name = 'sharpapi'
     env_key = 'SHARPAPI_KEY'
-    BASE = 'https://api.sharpapi.io/v1'
+    BASE = 'https://api.sharpapi.io/api/v1'
 
     def league_id(self, code):
-        return None  # enable once soccer league mapping is confirmed live
+        return None  # enable once soccer league/EPL coverage is confirmed live
 
     def raw_fetch(self, code):
-        r = requests.get(f"{self.BASE}/odds", timeout=20,
-                         headers={'Authorization': f'Bearer {self.api_key}'},
+        r = requests.get(f"{self.BASE}/events", timeout=20,
+                         headers={'X-API-Key': self.api_key},
                          params={'sport': 'soccer'})
         return {'status': r.status_code, 'body': r.json() if r.ok else r.text[:2000]}
 
@@ -289,19 +294,30 @@ class TheRundownProvider(Provider):
         return self.SPORT.get(code)
 
     def _call_date(self, sid, date):
-        r = requests.get(f"{self.BASE}/sports/{sid}/events/{date}", timeout=20,
-                         headers={'X-TheRundown-Key': self.api_key},
-                         params={'market_ids': '1', 'odds_format': 'decimal', 'hide_closed': 'true'})
-        rem = r.headers.get('x-ratelimit-remaining') or r.headers.get('X-RateLimit-Remaining')
-        if rem is not None:
-            try:
-                self.remaining = int(float(rem))
-            except ValueError:
-                pass
-        if r.status_code in (401, 403, 429):
-            raise ProviderExhausted(f"therundown HTTP {r.status_code}")
-        r.raise_for_status()
-        return r.json()
+        for attempt in range(2):
+            r = requests.get(f"{self.BASE}/sports/{sid}/events/{date}", timeout=20,
+                             headers={'X-TheRundown-Key': self.api_key},
+                             params={'market_ids': '1', 'odds_format': 'decimal', 'hide_closed': 'true'})
+            rem = r.headers.get('x-ratelimit-remaining') or r.headers.get('X-RateLimit-Remaining')
+            if rem is not None:
+                try:
+                    self.remaining = int(float(rem))
+                except ValueError:
+                    pass
+            if r.status_code == 429:
+                if attempt == 0:
+                    try:
+                        wait = float(r.headers.get('Retry-After', '1'))
+                    except ValueError:
+                        wait = 1.0
+                    time.sleep(min(max(wait, 0.5), 2.0))
+                    continue
+                raise RateLimited("therundown HTTP 429")
+            if r.status_code in (401, 403):
+                raise ProviderExhausted(f"therundown HTTP {r.status_code}")
+            r.raise_for_status()
+            return r.json()
+        raise RateLimited("therundown HTTP 429")
 
     def raw_fetch(self, code):
         import datetime as dt
@@ -319,14 +335,18 @@ class TheRundownProvider(Provider):
         if not sid:
             return []
         out = []
-        for i in range(0, 8):
+        for i in range(0, 7):
             date = (dt.date.today() + dt.timedelta(days=i)).isoformat()
             try:
                 data = self._call_date(sid, date)
             except ProviderExhausted:
                 raise
+            except RateLimited:
+                break  # keep what we have; don't penalise the provider
             except Exception:
                 continue
+            if i < 6:
+                time.sleep(0.2)  # stay under the per-second burst limit
             for ev in (data.get('events') or []):
                 teams = ev.get('teams_normalized') or ev.get('teams') or []
                 hraw = araw = None
