@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse
 
 from predictor import PoissonPredictor
 from data_loader import LEAGUES
-from odds_client import OddsClient
+from odds_providers import OddsManager
 from acca_builder import propose_accas, _extract_markets
 
 BASE = Path(__file__).parent
@@ -36,7 +36,7 @@ app = FastAPI(title="Football Predictor API")
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
                    allow_methods=["*"], allow_headers=["*"])
 
-odds_client = OddsClient(os.getenv('ODDS_API_KEY'))
+odds = OddsManager()
 
 # Lazy-loaded model cache: {league_code: PoissonPredictor}
 _model_cache: Dict[str, PoissonPredictor] = {}
@@ -63,7 +63,7 @@ def leagues():
                         'odds_key': info.get('odds_key'),
                         'group': info.get('group', 'Other'),
                         'live': bool(info.get('odds_key'))})
-    return {'leagues': out, 'odds_configured': odds_client.is_configured}
+    return {'leagues': out, 'odds_configured': odds.is_configured}
 
 
 @app.get("/api/teams/{league}")
@@ -94,12 +94,11 @@ def fixtures(league: str):
     """Upcoming fixtures in a league, each with prediction + value bet analysis."""
     if league not in LEAGUES:
         raise HTTPException(404, f"Unknown league '{league}'")
-    if not odds_client.is_configured:
-        raise HTTPException(503, "ODDS_API_KEY not configured on server")
+    if not odds.is_configured:
+        raise HTTPException(503, "No odds provider configured on server")
 
     model = get_model(league)
-    sport_key = LEAGUES[league]['odds_key']
-    raw = odds_client.fixtures_with_odds(sport_key)
+    raw = odds.fixtures_for_league(league)
 
     out = []
     for fx in raw:
@@ -143,16 +142,15 @@ def accas(league: str, max_legs: int = 5, days: int = 3, target_legs: Optional[i
     """
     if league not in LEAGUES:
         raise HTTPException(404, f"Unknown league '{league}'")
-    if not odds_client.is_configured:
-        raise HTTPException(503, "ODDS_API_KEY not configured on server")
+    if not odds.is_configured:
+        raise HTTPException(503, "No odds provider configured on server")
 
     from datetime import datetime, timezone, timedelta
     now = datetime.now(timezone.utc)
     cutoff = now + timedelta(days=days)
 
     model = get_model(league)
-    sport_key = LEAGUES[league]['odds_key']
-    raw = odds_client.fixtures_with_odds(sport_key)
+    raw = odds.fixtures_for_league(league)
 
     enriched = []
     for fx in raw:
@@ -206,8 +204,8 @@ def candidates(leagues: str = "all", days: int = 7):
     flagged via odds_source), and edge. Odds responses are cached server-side,
     so repeated Builder runs don't spend extra Odds-API quota.
     """
-    if not odds_client.is_configured:
-        raise HTTPException(503, "ODDS_API_KEY not configured on server")
+    if not odds.is_configured:
+        raise HTTPException(503, "No odds provider configured on server")
 
     if leagues.strip().lower() == "all":
         codes = [c for c in LEAGUES if (MODELS_DIR / f"{c}.pkl").exists()]
@@ -222,14 +220,13 @@ def candidates(leagues: str = "all", days: int = 7):
     out = []
     considered = 0
     for code in codes:
-        sport_key = LEAGUES[code].get('odds_key')
-        if not sport_key:
+        if not LEAGUES[code].get('odds_key'):
             continue
         try:
             model = get_model(code)
         except HTTPException:
             continue
-        raw = odds_client.fixtures_with_odds(sport_key)
+        raw = odds.fixtures_for_league(code)
         for fx in raw:
             try:
                 kickoff = datetime.fromisoformat(fx['commence_time'].replace('Z', '+00:00'))
@@ -296,20 +293,21 @@ if STATIC_DIR.exists():
 @app.get("/api/health")
 def health():
     return {'ok': True, 'models_loaded': len(_model_cache),
-            'odds_configured': odds_client.is_configured}
+            'odds_configured': odds.is_configured}
+
+
+@app.get("/api/providers")
+def providers():
+    """Odds providers in fallback order, with remaining quota where known."""
+    return {'providers': odds.status(), 'configured': odds.is_configured}
 
 
 @app.get("/api/diagnostics")
 def diagnostics():
-    """Safe diagnostics endpoint — reveals env state without leaking secrets."""
-    raw_env = os.getenv('ODDS_API_KEY')
-    key_val = odds_client.api_key
+    """Safe diagnostics endpoint — reveals state without leaking secrets."""
     return {
-        'env_var_present': raw_env is not None,
-        'env_var_raw_length': len(raw_env) if raw_env else 0,
-        'env_var_stripped_length': len(key_val) if key_val else 0,
-        'env_var_first3': key_val[:3] if key_val else None,
-        'env_var_last3': key_val[-3:] if key_val else None,
+        'odds_providers': odds.status(),
+        'odds_configured': odds.is_configured,
         'models_trained': len([p for p in MODELS_DIR.glob('*.pkl')]) if MODELS_DIR.exists() else 0,
         'models_cached': len(_model_cache),
     }
