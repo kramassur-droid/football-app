@@ -119,9 +119,131 @@ class TheOddsAPIProvider(Provider):
         return out
 
 
+
+# API-Football league ids (api-sports.io v3). Verify/adjust any that return no
+# fixtures via the live /api/providers + /api/fixtures check.
+APIFOOTBALL_LEAGUE_IDS = {
+    'E0': 39, 'E1': 40, 'E2': 41, 'E3': 42, 'SC0': 179,
+    'SP1': 140, 'SP2': 141, 'D1': 78, 'D2': 79, 'I1': 135, 'I2': 136,
+    'F1': 61, 'F2': 62, 'N1': 88, 'B1': 144, 'P1': 94, 'T1': 203, 'G1': 197,
+    'USA': 253, 'BRA': 71, 'ARG': 128, 'MEX': 262, 'JPN': 98,
+    'SWE': 113, 'NOR': 103, 'DNK': 119, 'AUT': 218, 'SUI': 207,
+    'POL': 106, 'IRL': 357,
+}
+
+# A few name fixes specific to API-Football spellings (merged over TEAM_ALIASES).
+APIFOOTBALL_ALIASES = {
+    'Bayern München': 'Bayern Munich', 'Borussia Mönchengladbach': "M'gladbach",
+    'FC Koln': 'FC Koln', '1. FC Köln': 'FC Koln', 'Köln': 'FC Koln',
+    'Paris Saint Germain': 'Paris SG', 'Paris Saint-Germain': 'Paris SG',
+    'Atletico Madrid': 'Ath Madrid', 'Athletic Club': 'Ath Bilbao',
+    'Inter': 'Inter', 'AC Milan': 'Milan', 'Nottingham Forest': "Nott'm Forest",
+}
+
+
+def _norm_af(name: str) -> str:
+    return APIFOOTBALL_ALIASES.get(name) or TEAM_ALIASES.get(name, name)
+
+
+class ApiFootballProvider(Provider):
+    """api-football.com (API-Sports v3). Free tier: 100 requests/day, all
+    endpoints. Fixtures via /fixtures?next=, odds (Match Winner) via /odds."""
+    name = 'api_football'
+    env_key = 'APIFOOTBALL_KEY'
+    BASE = 'https://v3.football.api-sports.io'
+    NEXT = 20  # upcoming fixtures to pull per league
+
+    def league_id(self, code: str):
+        return APIFOOTBALL_LEAGUE_IDS.get(code)
+
+    def _get(self, path: str, params: Dict) -> Dict:
+        r = requests.get(f"{self.BASE}{path}", timeout=20,
+                         headers={'x-apisports-key': self.api_key}, params=params)
+        rem = r.headers.get('x-ratelimit-requests-remaining')
+        if rem is not None:
+            try:
+                self.remaining = int(float(rem))
+            except ValueError:
+                pass
+        if r.status_code in (429,):
+            raise ProviderExhausted("api_football HTTP 429")
+        r.raise_for_status()
+        data = r.json()
+        errs = data.get('errors') or {}
+        # api-sports returns errors as dict (or list); a daily-limit hit shows here
+        text = str(errs).lower()
+        if errs and ('limit' in text or 'quota' in text or 'rate' in text):
+            raise ProviderExhausted(f"api_football: {errs}")
+        return data
+
+    def fetch(self, code: str) -> List[Dict]:
+        lid = self.league_id(code)
+        if not lid:
+            return []
+        fx = self._get('/fixtures', {'league': lid, 'next': self.NEXT, 'timezone': 'UTC'})
+        resp = fx.get('response') or []
+        if not resp:
+            return []
+        season = None
+        for it in resp:
+            season = (it.get('league') or {}).get('season')
+            if season:
+                break
+
+        # odds (Match Winner = bet id 1) keyed by fixture id; best price per outcome
+        odds_by_fx: Dict[int, Dict] = {}
+        if season is not None:
+            try:
+                od = self._get('/odds', {'league': lid, 'season': season, 'bet': 1})
+                for item in od.get('response') or []:
+                    fid = (item.get('fixture') or {}).get('id')
+                    if fid is None:
+                        continue
+                    best = {'home': None, 'draw': None, 'away': None}
+                    for bk in item.get('bookmakers') or []:
+                        for bet in bk.get('bets') or []:
+                            if str(bet.get('id')) != '1':
+                                continue
+                            for v in bet.get('values') or []:
+                                val = str(v.get('value', '')).lower()
+                                key = ('home' if val == 'home' else
+                                       'away' if val == 'away' else
+                                       'draw' if val == 'draw' else None)
+                                if not key:
+                                    continue
+                                try:
+                                    price = float(v.get('odd'))
+                                except (TypeError, ValueError):
+                                    continue
+                                if best[key] is None or price > best[key]:
+                                    best[key] = price
+                    odds_by_fx[fid] = best
+            except ProviderExhausted:
+                raise
+            except Exception as e:
+                print(f"api_football odds error {code}: {e}")
+
+        out = []
+        for it in resp:
+            fid = (it.get('fixture') or {}).get('id')
+            when = (it.get('fixture') or {}).get('date')
+            teams = it.get('teams') or {}
+            hraw = (teams.get('home') or {}).get('name')
+            araw = (teams.get('away') or {}).get('name')
+            if not (hraw and araw and when):
+                continue
+            out.append({
+                'home': _norm_af(hraw), 'away': _norm_af(araw),
+                'home_raw': hraw, 'away_raw': araw,
+                'commence_time': when,
+                'odds': odds_by_fx.get(fid, {'home': None, 'draw': None, 'away': None}),
+            })
+        return out
+
+
 # Priority order. Add API-Football, SharpAPI, TheRundown, SportsGameOdds, OddsPapi
 # here as their adapters are implemented and tested with a real key.
-PROVIDER_CLASSES = [TheOddsAPIProvider]
+PROVIDER_CLASSES = [ApiFootballProvider, TheOddsAPIProvider]
 
 
 class OddsManager:
