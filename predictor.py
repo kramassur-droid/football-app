@@ -16,8 +16,74 @@ fitted by maximum likelihood on historical results with:
 from __future__ import annotations
 
 import pickle
+import re
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional
+
+
+def _canon(name: str) -> str:
+    """Canonical form for fuzzy team-name matching: strip accents, lowercase,
+    drop punctuation, collapse whitespace. "Málaga" -> "malaga",
+    "Paris Saint-Germain" -> "paris saint germain"."""
+    s = unicodedata.normalize('NFKD', name or '')
+    s = ''.join(c for c in s if not unicodedata.combining(c))
+    s = s.lower().replace('&', ' and ')
+    s = re.sub(r"[^a-z0-9 ]", ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+# Full / alternative feed names -> football-data.co.uk short forms, keyed by
+# canonical form. Only applied when the target exists in the league's data,
+# so a global table is safe across leagues.
+_ALIASES = {
+    # Premier League
+    'manchester united': 'Man United', 'manchester city': 'Man City',
+    'newcastle united': 'Newcastle', 'tottenham hotspur': 'Tottenham',
+    'wolverhampton wanderers': 'Wolves', 'west ham united': 'West Ham',
+    'nottingham forest': "Nott'm Forest", 'brighton and hove albion': 'Brighton',
+    'afc bournemouth': 'Bournemouth', 'leicester city': 'Leicester',
+    'leeds united': 'Leeds', 'ipswich town': 'Ipswich',
+    # La Liga
+    'atletico madrid': 'Ath Madrid', 'atletico de madrid': 'Ath Madrid',
+    'athletic club': 'Ath Bilbao', 'athletic bilbao': 'Ath Bilbao',
+    'real betis': 'Betis', 'real sociedad': 'Sociedad', 'rayo vallecano': 'Vallecano',
+    'celta vigo': 'Celta', 'rc celta': 'Celta', 'rc celta de vigo': 'Celta',
+    'espanyol': 'Espanol', 'rcd espanyol': 'Espanol', 'deportivo alaves': 'Alaves',
+    'deportivo la coruna': 'La Coruna', 'real oviedo': 'Oviedo',
+    'racing santander': 'Santander', 'real valladolid': 'Valladolid',
+    'ud las palmas': 'Las Palmas', 'ud almeria': 'Almeria', 'cd leganes': 'Leganes',
+    'rcd mallorca': 'Mallorca',
+    # Ligue 1
+    'paris saint germain': 'Paris SG', 'psg': 'Paris SG', 'as monaco': 'Monaco',
+    'as saint etienne': 'St Etienne', 'saint etienne': 'St Etienne',
+    'stade rennais': 'Rennes', 'stade brestois': 'Brest', 'stade de reims': 'Reims',
+    'rc lens': 'Lens', 'losc lille': 'Lille', 'losc': 'Lille', 'ogc nice': 'Nice',
+    'fc nantes': 'Nantes', 'fc metz': 'Metz', 'fc lorient': 'Lorient',
+    'olympique lyonnais': 'Lyon', 'olympique de marseille': 'Marseille',
+    'olympique marseille': 'Marseille', 'montpellier hsc': 'Montpellier',
+    'toulouse fc': 'Toulouse', 'rc strasbourg': 'Strasbourg', 'rc strasbourg alsace': 'Strasbourg',
+    # Serie A
+    'inter milan': 'Inter', 'internazionale': 'Inter', 'fc internazionale': 'Inter',
+    'ac milan': 'Milan', 'as roma': 'Roma', 'ssc napoli': 'Napoli',
+    'hellas verona': 'Verona', 'ac monza': 'Monza', 'us lecce': 'Lecce',
+    'us sassuolo': 'Sassuolo', 'acf fiorentina': 'Fiorentina',
+    # Bundesliga
+    'bayern munich': 'Bayern Munich', 'fc bayern munich': 'Bayern Munich',
+    'bayern munchen': 'Bayern Munich', 'fc bayern munchen': 'Bayern Munich',
+    'borussia dortmund': 'Dortmund', 'bayer leverkusen': 'Leverkusen',
+    'bayer 04 leverkusen': 'Leverkusen', 'eintracht frankfurt': 'Ein Frankfurt',
+    'borussia monchengladbach': "M'gladbach", 'vfb stuttgart': 'Stuttgart',
+    'vfl wolfsburg': 'Wolfsburg', 'fc koln': 'FC Koln', '1 fc koln': 'FC Koln',
+    'union berlin': 'Union Berlin', '1 fc union berlin': 'Union Berlin',
+    'werder bremen': 'Werder Bremen', 'sv werder bremen': 'Werder Bremen',
+    'tsg hoffenheim': 'Hoffenheim', 'tsg 1899 hoffenheim': 'Hoffenheim',
+    'fc st pauli': 'St Pauli', 'st pauli': 'St Pauli', '1 fc heidenheim': 'Heidenheim',
+    'sc freiburg': 'Freiburg', 'fc augsburg': 'Augsburg', 'mainz 05': 'Mainz',
+    '1 fsv mainz 05': 'Mainz', 'fc schalke 04': 'Schalke 04', 'hamburger sv': 'Hamburg',
+    # England lower divisions
+    'bristol rovers': 'Bristol Rvs', 'mk dons': 'Milton Keynes Dons',
+}
 
 import numpy as np
 import pandas as pd
@@ -143,36 +209,47 @@ class PoissonPredictor:
         return sorted(self.team_params.keys())
 
     def _resolve(self, team: str):
-        """Map a provider's team name to one this model knows, tolerating the
-        suffix/wording differences between feeds (e.g. "Brentford FC" ->
-        "Brentford", "Hull City" -> "Hull", "Brighton & Hove Albion" ->
-        "Brighton"). Returns the known name, or None."""
+        """Map a provider's team name to one this model knows, tolerating accents
+        and feed wording differences ("Málaga" -> "Malaga",
+        "Paris Saint-Germain" -> "Paris SG", "Atlético Madrid" -> "Ath Madrid",
+        "Brentford FC" -> "Brentford"). Returns the known name, or None."""
         if not team:
             return None
         if team in self.team_params:
             return team
         t = team.strip()
+        if t in self.team_params:
+            return t
+        # canonical index of known teams (accent/punctuation-insensitive)
+        if not hasattr(self, '_canon_index'):
+            self._canon_index = {_canon(k): k for k in self.team_params}
+        c = _canon(t)
+        # explicit alias -> known short form (only if that team exists here)
+        tgt = _ALIASES.get(c)
+        if tgt and tgt in self.team_params:
+            return tgt
+        # accent/punctuation-insensitive exact match
+        if c in self._canon_index:
+            return self._canon_index[c]
+        # drop a trailing club suffix, then retry exact + canonical
         for suf in (' FC', ' AFC', ' CF', ' SC', ' SV', ' CD'):
             if t.endswith(suf):
                 s = t[:-len(suf)].strip()
                 if s in self.team_params:
                     return s
-                t = s
-        if t in self.team_params:
-            return t
-        tl = t.lower()
+                if _canon(s) in self._canon_index:
+                    return self._canon_index[_canon(s)]
         # known team is the leading word(s) of the provider name (longest wins)
         best = None
-        for k in self.team_params:
-            kl = k.lower()
-            if tl == kl or tl.startswith(kl + ' '):
-                if best is None or len(kl) > len(best.lower()):
-                    best = k
+        for ck, k in self._canon_index.items():
+            if c == ck or c.startswith(ck + ' '):
+                if best is None or len(ck) > len(best[0]):
+                    best = (ck, k)
         if best:
-            return best
+            return best[1]
         # or the provider name is the leading word(s) of a known team
-        for k in self.team_params:
-            if k.lower().startswith(tl + ' '):
+        for ck, k in self._canon_index.items():
+            if ck.startswith(c + ' '):
                 return k
         return None
 
