@@ -499,7 +499,7 @@ class OddsPapiProvider(Provider):
     def league_id(self, code):
         return self.TOURNAMENTS.get(code)
 
-    def _get(self, path, params):
+    def _get(self, path, params, _retry=True):
         p = dict(params)
         p['apiKey'] = self.api_key
         r = requests.get(f"{self.BASE}{path}", timeout=25, params=p)
@@ -509,7 +509,17 @@ class OddsPapiProvider(Provider):
                 self.remaining = int(float(rem))
             except ValueError:
                 pass
-        if r.status_code in (401, 403, 429):
+        if r.status_code == 429:
+            # Burst rate-limit, not quota exhaustion: back off once, then treat
+            # as transient so the whole provider is NOT benched for 24h.
+            if _retry:
+                try:
+                    time.sleep(min(5.0, float(r.headers.get('Retry-After') or 1.0)))
+                except ValueError:
+                    time.sleep(1.0)
+                return self._get(path, params, _retry=False)
+            raise RateLimited("oddspapi HTTP 429")
+        if r.status_code in (401, 403):
             raise ProviderExhausted(f"oddspapi HTTP {r.status_code}")
         r.raise_for_status()
         return r.json()
@@ -575,7 +585,7 @@ class OddsPapiProvider(Provider):
             'from': now.strftime('%Y-%m-%dT%H:%M:%SZ'),
             'to': (now + dt.timedelta(days=7)).strftime('%Y-%m-%dT%H:%M:%SZ')}))
         out = []
-        for f in fx[:self.MAX_ODDS_CALLS]:
+        for i, f in enumerate(fx[:self.MAX_ODDS_CALLS]):
             hraw = f.get('participant1Name')
             araw = f.get('participant2Name')
             when = f.get('startTime')
@@ -584,9 +594,17 @@ class OddsPapiProvider(Provider):
                 continue
             best = {'home': None, 'draw': None, 'away': None}
             try:
+                if i:
+                    time.sleep(0.15)  # space odds calls to avoid burst 429s
                 best = self._parse_odds(self._get('/odds', {'fixtureId': fid, 'oddsFormat': 'decimal'}))
             except ProviderExhausted:
                 raise
+            except RateLimited:
+                # keep fixtures gathered so far, stop hitting odds this round
+                out.append({'home': _norm(hraw), 'away': _norm(araw),
+                            'home_raw': hraw, 'away_raw': araw,
+                            'commence_time': when, 'odds': best})
+                break
             except Exception:
                 pass
             out.append({'home': _norm(hraw), 'away': _norm(araw),
