@@ -291,7 +291,7 @@ class TheRundownProvider(Provider):
     def _call_date(self, sid, date):
         r = requests.get(f"{self.BASE}/sports/{sid}/events/{date}", timeout=20,
                          headers={'X-TheRundown-Key': self.api_key},
-                         params={'market_ids': '1,2,3', 'main_line': 'true', 'hide_closed': 'true'})
+                         params={'market_ids': '1', 'odds_format': 'decimal', 'hide_closed': 'true'})
         rem = r.headers.get('x-ratelimit-remaining') or r.headers.get('X-RateLimit-Remaining')
         if rem is not None:
             try:
@@ -309,6 +309,9 @@ class TheRundownProvider(Provider):
         if not sid:
             return {'note': 'league not covered by TheRundown'}
         return self._call_date(sid, dt.date.today().isoformat())
+
+    def covers(self, code):
+        return self.league_id(code) is not None
 
     def fetch(self, code):
         import datetime as dt
@@ -335,15 +338,28 @@ class TheRundownProvider(Provider):
                 when = ev.get('event_date') or ev.get('date_event')
                 if not (hraw and araw and when):
                     continue
+                # v2 moneyline: markets[market_id=1] -> participants -> lines -> prices{affiliate}
                 best = {'home': None, 'draw': None, 'away': None}
-                lines = ev.get('lines') or {}
-                if isinstance(lines, dict):
-                    for ld in lines.values():
-                        ml = (ld or {}).get('moneyline') or {}
-                        for side, field in (('home', 'moneyline_home'), ('draw', 'moneyline_draw'), ('away', 'moneyline_away')):
-                            dec = _american_to_decimal(ml.get(field))
-                            if dec and (best[side] is None or dec > best[side]):
-                                best[side] = dec
+                for mkt in ev.get('markets') or []:
+                    if str(mkt.get('market_id')) != '1' and mkt.get('name') != 'moneyline':
+                        continue
+                    for part in mkt.get('participants') or []:
+                        pname = part.get('name')
+                        side = ('home' if pname == hraw else
+                                'away' if pname == araw else 'draw')
+                        pbest = None
+                        for ln in part.get('lines') or []:
+                            for pr in (ln.get('prices') or {}).values():
+                                try:
+                                    val = float(pr.get('price'))
+                                except (TypeError, ValueError):
+                                    continue
+                                if val <= 1.0:  # decimal must be >1; 0.0001 = off the board
+                                    continue
+                                if pbest is None or val > pbest:
+                                    pbest = val
+                        if pbest is not None and (best[side] is None or pbest > best[side]):
+                            best[side] = pbest
                 out.append({'home': _norm(hraw), 'away': _norm(araw),
                             'home_raw': hraw, 'away_raw': araw,
                             'commence_time': when, 'odds': best})
@@ -450,8 +466,11 @@ class OddsPapiProvider(Provider):
 
 # Priority order. Add API-Football, SharpAPI, TheRundown, SportsGameOdds, OddsPapi
 # here as their adapters are implemented and tested with a real key.
-PROVIDER_CLASSES = [ApiFootballProvider, TheOddsAPIProvider, SharpApiProvider,
-                    TheRundownProvider, SportsGameOddsProvider, OddsPapiProvider]
+# NOTE: API-Football's FREE tier only serves previous-season data (no current
+# fixtures), so ApiFootballProvider is kept defined but left OUT of the live
+# chain. Re-add it here if the API-Football plan is ever upgraded.
+PROVIDER_CLASSES = [TheRundownProvider, TheOddsAPIProvider,
+                    SportsGameOddsProvider, SharpApiProvider, OddsPapiProvider]
 
 
 class OddsManager:
