@@ -142,11 +142,48 @@ class PoissonPredictor:
     def known_teams(self) -> List[str]:
         return sorted(self.team_params.keys())
 
+    def _resolve(self, team: str):
+        """Map a provider's team name to one this model knows, tolerating the
+        suffix/wording differences between feeds (e.g. "Brentford FC" ->
+        "Brentford", "Hull City" -> "Hull", "Brighton & Hove Albion" ->
+        "Brighton"). Returns the known name, or None."""
+        if not team:
+            return None
+        if team in self.team_params:
+            return team
+        t = team.strip()
+        for suf in (' FC', ' AFC', ' CF', ' SC', ' SV', ' CD'):
+            if t.endswith(suf):
+                s = t[:-len(suf)].strip()
+                if s in self.team_params:
+                    return s
+                t = s
+        if t in self.team_params:
+            return t
+        tl = t.lower()
+        # known team is the leading word(s) of the provider name (longest wins)
+        best = None
+        for k in self.team_params:
+            kl = k.lower()
+            if tl == kl or tl.startswith(kl + ' '):
+                if best is None or len(kl) > len(best.lower()):
+                    best = k
+        if best:
+            return best
+        # or the provider name is the leading word(s) of a known team
+        for k in self.team_params:
+            if k.lower().startswith(tl + ' '):
+                return k
+        return None
+
     def _params_for(self, team: str):
         """Return (params, is_known). Unknown teams get the fallback profile."""
         p = self.team_params.get(team)
         if p is not None:
             return p, True
+        r = self._resolve(team)
+        if r is not None:
+            return self.team_params[r], True
         return {'attack': self.baseline_attack, 'defense': self.baseline_defense}, False
 
     def predict_match(self, home: str, away: str, max_goals: int = 6,
