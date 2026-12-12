@@ -296,6 +296,24 @@ def health():
             'odds_configured': odds.is_configured}
 
 
+@app.get("/api/raw/{name}/{league}")
+def raw_provider(name: str, league: str):
+    """Inspect one provider's unparsed response for a league (for verifying
+    adapters against live data). Returns odds data only — never the API key."""
+    import json as _json
+    for p in odds.providers:
+        if p.name == name:
+            if not p.configured:
+                return {'provider': name, 'error': 'not configured'}
+            try:
+                data = p.raw_fetch(league)
+                return {'provider': name, 'league': league,
+                        'raw_truncated': _json.dumps(data)[:6000]}
+            except Exception as e:
+                return {'provider': name, 'league': league, 'error': str(e)}
+    return {'error': f'unknown provider {name}'}
+
+
 @app.get("/api/providers")
 def providers():
     """Odds providers in fallback order, with remaining quota where known."""

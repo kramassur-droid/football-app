@@ -65,6 +65,11 @@ class Provider:
     def fetch(self, code: str) -> List[Dict]:
         raise NotImplementedError
 
+    def raw_fetch(self, code: str):
+        """Return the provider's unparsed response for one league, for live
+        schema inspection via /api/raw. Overridden where implemented."""
+        return {'note': 'raw_fetch not implemented'}
+
 
 class TheOddsAPIProvider(Provider):
     """the-odds-api.com — best UK/EU bookmaker coverage. Credits = regions x markets,
@@ -241,9 +246,212 @@ class ApiFootballProvider(Provider):
         return out
 
 
+
+def _american_to_decimal(a):
+    try:
+        a = float(a)
+    except (TypeError, ValueError):
+        return None
+    if a == 0:
+        return None
+    return round((a / 100.0) + 1, 3) if a > 0 else round((100.0 / abs(a)) + 1, 3)
+
+
+class SharpApiProvider(Provider):
+    """sharpapi.io — generous free tier but US-leaning; soccer UK/EU coverage
+    unverified. Inert until its live schema is confirmed via /api/raw."""
+    name = 'sharpapi'
+    env_key = 'SHARPAPI_KEY'
+    BASE = 'https://api.sharpapi.io/v1'
+
+    def league_id(self, code):
+        return None  # enable once soccer league mapping is confirmed live
+
+    def raw_fetch(self, code):
+        r = requests.get(f"{self.BASE}/odds", timeout=20,
+                         headers={'Authorization': f'Bearer {self.api_key}'},
+                         params={'sport': 'soccer'})
+        return {'status': r.status_code, 'body': r.json() if r.ok else r.text[:2000]}
+
+    def fetch(self, code):
+        return []
+
+
+class TheRundownProvider(Provider):
+    """therundown.io API v2. Per-date events endpoint; soccer split by sport_id.
+    Moneyline odds may be American -> converted to decimal."""
+    name = 'therundown'
+    env_key = 'THERUNDOWN_KEY'
+    BASE = 'https://therundown.io/api/v2'
+    SPORT = {'USA': 10, 'E0': 11, 'F1': 12, 'D1': 13, 'SP1': 14, 'I1': 15, 'JPN': 19, 'MEX': 34}
+
+    def league_id(self, code):
+        return self.SPORT.get(code)
+
+    def _call_date(self, sid, date):
+        r = requests.get(f"{self.BASE}/sports/{sid}/events/{date}", timeout=20,
+                         headers={'X-TheRundown-Key': self.api_key},
+                         params={'market_ids': '1,2,3', 'main_line': 'true', 'hide_closed': 'true'})
+        rem = r.headers.get('x-ratelimit-remaining') or r.headers.get('X-RateLimit-Remaining')
+        if rem is not None:
+            try:
+                self.remaining = int(float(rem))
+            except ValueError:
+                pass
+        if r.status_code in (401, 403, 429):
+            raise ProviderExhausted(f"therundown HTTP {r.status_code}")
+        r.raise_for_status()
+        return r.json()
+
+    def raw_fetch(self, code):
+        import datetime as dt
+        sid = self.league_id(code)
+        if not sid:
+            return {'note': 'league not covered by TheRundown'}
+        return self._call_date(sid, dt.date.today().isoformat())
+
+    def fetch(self, code):
+        import datetime as dt
+        sid = self.league_id(code)
+        if not sid:
+            return []
+        out = []
+        for i in range(0, 8):
+            date = (dt.date.today() + dt.timedelta(days=i)).isoformat()
+            try:
+                data = self._call_date(sid, date)
+            except ProviderExhausted:
+                raise
+            except Exception:
+                continue
+            for ev in (data.get('events') or []):
+                teams = ev.get('teams_normalized') or ev.get('teams') or []
+                hraw = araw = None
+                for t in teams:
+                    if t.get('is_home'):
+                        hraw = t.get('name') or t.get('mascot')
+                    if t.get('is_away'):
+                        araw = t.get('name') or t.get('mascot')
+                when = ev.get('event_date') or ev.get('date_event')
+                if not (hraw and araw and when):
+                    continue
+                best = {'home': None, 'draw': None, 'away': None}
+                lines = ev.get('lines') or {}
+                if isinstance(lines, dict):
+                    for ld in lines.values():
+                        ml = (ld or {}).get('moneyline') or {}
+                        for side, field in (('home', 'moneyline_home'), ('draw', 'moneyline_draw'), ('away', 'moneyline_away')):
+                            dec = _american_to_decimal(ml.get(field))
+                            if dec and (best[side] is None or dec > best[side]):
+                                best[side] = dec
+                out.append({'home': _norm(hraw), 'away': _norm(araw),
+                            'home_raw': hraw, 'away_raw': araw,
+                            'commence_time': when, 'odds': best})
+        return out
+
+
+class SportsGameOddsProvider(Provider):
+    """sportsgameodds.com API v2. Free Amateur tier covers ~8 leagues."""
+    name = 'sportsgameodds'
+    env_key = 'SGO_KEY'
+    BASE = 'https://api.sportsgameodds.com/v2'
+    LEAGUES_MAP = {'E0': 'EPL', 'SP1': 'LA_LIGA', 'D1': 'BUNDESLIGA', 'I1': 'SERIE_A',
+                   'F1': 'LIGUE_1', 'USA': 'MLS', 'N1': 'EREDIVISIE', 'P1': 'PRIMEIRA_LIGA'}
+
+    def league_id(self, code):
+        return self.LEAGUES_MAP.get(code)
+
+    def _call(self, code):
+        import datetime as dt
+        lid = self.league_id(code)
+        now = dt.datetime.now(dt.timezone.utc)
+        r = requests.get(f"{self.BASE}/events", timeout=20,
+                         headers={'X-Api-Key': self.api_key},
+                         params={'leagueID': lid, 'startsAfter': now.isoformat(),
+                                 'startsBefore': (now + dt.timedelta(days=10)).isoformat(),
+                                 'oddsAvailable': 'true', 'limit': 50})
+        rem = r.headers.get('x-ratelimit-remaining-month') or r.headers.get('X-RateLimit-Remaining')
+        if rem is not None:
+            try:
+                self.remaining = int(float(rem))
+            except ValueError:
+                pass
+        if r.status_code in (401, 403, 429):
+            raise ProviderExhausted(f"sgo HTTP {r.status_code}")
+        r.raise_for_status()
+        return r.json()
+
+    def raw_fetch(self, code):
+        if not self.league_id(code):
+            return {'note': 'league not covered by SportsGameOdds free tier'}
+        return self._call(code)
+
+    def fetch(self, code):
+        if not self.league_id(code):
+            return []
+        data = self._call(code)
+        events = data.get('data') or data.get('events') or []
+        out = []
+        for ev in events:
+            teams = ev.get('teams') or {}
+            h = teams.get('home') or {}
+            a = teams.get('away') or {}
+            hraw = (h.get('names') or {}).get('long') or h.get('name')
+            araw = (a.get('names') or {}).get('long') or a.get('name')
+            when = (ev.get('status') or {}).get('startsAt') or ev.get('startsAt')
+            if not (hraw and araw and when):
+                continue
+            best = {'home': None, 'draw': None, 'away': None}
+            odds = ev.get('odds') or {}
+            if isinstance(odds, dict):
+                for oid, od in odds.items():
+                    oidl = str(oid).lower()
+                    if '-ml-' not in oidl and 'moneyline' not in oidl:
+                        continue
+                    side = ('home' if oidl.endswith('home') else 'away' if oidl.endswith('away')
+                            else 'draw' if oidl.endswith('draw') else None)
+                    if not side or not isinstance(od, dict):
+                        continue
+                    price = od.get('odds') or od.get('decimalOdds') or od.get('price')
+                    try:
+                        price = float(price)
+                    except (TypeError, ValueError):
+                        price = None
+                    if price and (best[side] is None or price > best[side]):
+                        best[side] = price
+            out.append({'home': _norm(hraw), 'away': _norm(araw),
+                        'home_raw': hraw, 'away_raw': araw,
+                        'commence_time': when, 'odds': best})
+        return out
+
+
+class OddsPapiProvider(Provider):
+    """oddspapi.io API v4. Fixtures are soccer-wide (sportId); per-league mapping
+    needs the live tournament ids. Inert until confirmed via /api/raw."""
+    name = 'oddspapi'
+    env_key = 'ODDSPAPI_KEY'
+    BASE = 'https://api.oddspapi.io/v4'
+    SOCCER_SPORT_ID = 10
+
+    def league_id(self, code):
+        return None  # enable once tournament-id mapping is confirmed live
+
+    def raw_fetch(self, code):
+        import datetime as dt
+        today = dt.date.today()
+        r = requests.get(f"{self.BASE}/fixtures", timeout=20,
+                         params={'apiKey': self.api_key, 'sportId': self.SOCCER_SPORT_ID,
+                                 'from': today.isoformat(), 'to': (today + dt.timedelta(days=5)).isoformat()})
+        return {'status': r.status_code, 'body': r.json() if r.ok else r.text[:2000]}
+
+    def fetch(self, code):
+        return []
+
+
 # Priority order. Add API-Football, SharpAPI, TheRundown, SportsGameOdds, OddsPapi
 # here as their adapters are implemented and tested with a real key.
-PROVIDER_CLASSES = [ApiFootballProvider, TheOddsAPIProvider]
+PROVIDER_CLASSES = [ApiFootballProvider, TheOddsAPIProvider, SharpApiProvider,
+                    TheRundownProvider, SportsGameOddsProvider, OddsPapiProvider]
 
 
 class OddsManager:
