@@ -693,4 +693,6 @@ class OddsManager:
             'configured': p.configured,
             'remaining': st['providers'].get(p.name, {}).get('remaining'),
             'exhausted': self._exhausted(p.name),
+            'resets_at': (st['providers'].get(p.name, {}).get('exhausted_until')
+                          if self._exhausted(p.name) else None),
         } for p in self.providers]

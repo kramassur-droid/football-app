@@ -114,6 +114,7 @@
     <div class="tab" data-tab="builder">Builder</div>
     <div class="tab" data-tab="stats">Stats</div>
     <div class="tab" data-tab="manual">Custom</div>
+    <div class="tab" data-tab="apis">APIs</div>
   </div>
 
   <div id="tab-fixtures">
@@ -222,6 +223,10 @@
     </div>
     <div id="stats-content"><div class="spinner"></div></div>
   </div>
+
+  <div id="tab-apis" style="display:none;">
+    <div id="apis-content"><div class="spinner"></div></div>
+  </div>
 </main>
 
 <script>
@@ -276,6 +281,42 @@ async function init() {
   loadManualTeams();
 
   // Tab switching
+const PROVIDER_LABELS = {
+  therundown:'TheRundown', the_odds_api:'The Odds API',
+  sportsgameodds:'SportsGameOdds', oddspapi:'OddsPapi',
+  api_football:'API-Football', sharpapi:'SharpAPI'
+};
+async function loadProviders() {
+  const el = $('#apis-content');
+  el.innerHTML = '<div class="spinner"></div>';
+  try {
+    const d = await fetch(`${API}/api/providers?t=${Date.now()}`).then(r => r.json());
+    const ps = d.providers || [];
+    if (!ps.length) { el.innerHTML = '<div class="empty">No odds providers configured.</div>'; return; }
+    const now = Date.now() / 1000;
+    const rows = ps.map((p, i) => {
+      const label = PROVIDER_LABELS[p.name] || p.name;
+      let status, color;
+      if (!p.configured) { status = 'No key set'; color = 'var(--muted)'; }
+      else if (p.exhausted) {
+        const secs = p.resets_at ? Math.max(0, p.resets_at - now) : 0;
+        status = 'Quota used' + (secs ? ` \u00b7 resets in ${Math.ceil(secs/3600)}h` : '');
+        color = 'var(--red)';
+      } else { status = 'Active'; color = 'var(--green)'; }
+      const rem = (p.remaining === null || p.remaining === undefined) ? '\u2014' : p.remaining;
+      return `<tr><td style="color:var(--muted);">${i+1}</td><td class="name">${label}</td>`
+        + `<td style="color:${color};font-weight:600;">${status}</td>`
+        + `<td class="pts">${rem}</td></tr>`;
+    }).join('');
+    el.innerHTML =
+      `<div style="font-size:12px;color:var(--muted);margin-bottom:10px;line-height:1.5;">Odds providers are tried top to bottom \u2014 the app only falls through to the next one when the one above runs out of free credits.</div>`
+      + `<table class="stbl"><thead><tr><th>#</th><th class="name">Provider</th><th>Status</th><th>Left</th></tr></thead><tbody>${rows}</tbody></table>`
+      + `<div style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.5;">\u201cLeft\u201d is the remaining free credits each provider reports; a \u2014 means it hasn\u2019t been called yet this cycle, so there\u2019s no count to show.</div>`;
+  } catch (e) {
+    el.innerHTML = `<div class="error">Could not load providers: ${e.message}</div>`;
+  }
+}
+
   document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
     t.classList.add('active');
@@ -285,9 +326,11 @@ async function init() {
     $('#tab-builder').style.display = tab === 'builder' ? '' : 'none';
     $('#tab-stats').style.display = tab === 'stats' ? '' : 'none';
     $('#tab-manual').style.display = tab === 'manual' ? '' : 'none';
+    $('#tab-apis').style.display = tab === 'apis' ? '' : 'none';
     if (tab === 'accas') loadAccas();
     if (tab === 'builder') initBuilder();
     if (tab === 'stats') loadStats();
+    if (tab === 'apis') loadProviders();
   }));
 }
 
