@@ -462,26 +462,145 @@ class SportsGameOddsProvider(Provider):
 
 
 class OddsPapiProvider(Provider):
-    """oddspapi.io API v4. Fixtures are soccer-wide (sportId); per-league mapping
-    needs the live tournament ids. Inert until confirmed via /api/raw."""
+    """oddspapi.io API v4. Soccer 1X2 = marketId 101 (101/102/103 = H/D/A).
+    Resolves each league's tournamentId live from /v4/tournaments, then fetches
+    upcoming fixtures (statusId=0) and per-fixture odds."""
     name = 'oddspapi'
     env_key = 'ODDSPAPI_KEY'
     BASE = 'https://api.oddspapi.io/v4'
-    SOCCER_SPORT_ID = 10
+    SPORT_ID = 10
+    MKT_1X2 = '101'
+    OUTCOMES = {'101': 'home', '102': 'draw', '103': 'away'}
+    MAX_ODDS_CALLS = 12  # bound per-fixture odds calls (free tier = 250/mo)
+    # our code -> (category keyword, tournament-name keyword) to locate the id
+    TOURNAMENTS = {
+        'E0': ('england', 'premier league'), 'E1': ('england', 'championship'),
+        'E2': ('england', 'league one'), 'E3': ('england', 'league two'),
+        'SC0': ('scotland', 'premiership'),
+        'SP1': ('spain', 'laliga'), 'SP2': ('spain', 'laliga2'),
+        'D1': ('germany', 'bundesliga'), 'D2': ('germany', '2. bundesliga'),
+        'I1': ('italy', 'serie a'), 'I2': ('italy', 'serie b'),
+        'F1': ('france', 'ligue 1'), 'F2': ('france', 'ligue 2'),
+        'N1': ('netherlands', 'eredivisie'), 'B1': ('belgium', 'pro league'),
+        'P1': ('portugal', 'primeira'), 'T1': ('turkey', 'super lig'),
+        'G1': ('greece', 'super league'), 'USA': ('usa', 'mls'),
+        'BRA': ('brazil', 'serie a'), 'ARG': ('argentina', 'liga profesional'),
+        'MEX': ('mexico', 'liga mx'), 'JPN': ('japan', 'j1'),
+        'SWE': ('sweden', 'allsvenskan'), 'NOR': ('norway', 'eliteserien'),
+        'DNK': ('denmark', 'superliga'), 'AUT': ('austria', 'bundesliga'),
+        'SUI': ('switzerland', 'super league'), 'POL': ('poland', 'ekstraklasa'),
+        'IRL': ('ireland', 'premier division'),
+    }
+
+    def __init__(self):
+        super().__init__()
+        self._tid_cache = {}
 
     def league_id(self, code):
-        return None  # enable once tournament-id mapping is confirmed live
+        return self.TOURNAMENTS.get(code)
 
-    def raw_fetch(self, code):
-        import datetime as dt
-        today = dt.date.today()
-        r = requests.get(f"{self.BASE}/fixtures", timeout=20,
-                         params={'apiKey': self.api_key, 'sportId': self.SOCCER_SPORT_ID,
-                                 'from': today.isoformat(), 'to': (today + dt.timedelta(days=5)).isoformat()})
-        return {'status': r.status_code, 'body': r.json() if r.ok else r.text[:2000]}
+    def _get(self, path, params):
+        p = dict(params)
+        p['apiKey'] = self.api_key
+        r = requests.get(f"{self.BASE}{path}", timeout=25, params=p)
+        rem = r.headers.get('x-ratelimit-remaining') or r.headers.get('X-RateLimit-Remaining')
+        if rem is not None:
+            try:
+                self.remaining = int(float(rem))
+            except ValueError:
+                pass
+        if r.status_code in (401, 403, 429):
+            raise ProviderExhausted(f"oddspapi HTTP {r.status_code}")
+        r.raise_for_status()
+        return r.json()
+
+    @staticmethod
+    def _as_list(data):
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            for k in ('data', 'tournaments', 'fixtures', 'results'):
+                if isinstance(data.get(k), list):
+                    return data[k]
+        return []
+
+    def _tournament_id(self, code):
+        if code in self._tid_cache:
+            return self._tid_cache[code]
+        want = self.TOURNAMENTS.get(code)
+        if not want:
+            return None
+        cat_kw, name_kw = want
+        tours = self._as_list(self._get('/tournaments', {'sportId': self.SPORT_ID}))
+        best = None
+        for t in tours:
+            cn = str(t.get('categoryName', '')).lower()
+            tn = str(t.get('tournamentName', '')).lower()
+            ts = str(t.get('tournamentSlug', '')).lower()
+            if cat_kw in cn and (name_kw in tn or name_kw.replace(' ', '') in ts.replace('-', '')):
+                score = (t.get('futureFixtures') or 0) + (t.get('upcomingFixtures') or 0)
+                if best is None or score > best[1]:
+                    best = (t.get('tournamentId'), score)
+        tid = best[0] if best else None
+        self._tid_cache[code] = tid
+        return tid
+
+    def _parse_odds(self, od):
+        best = {'home': None, 'draw': None, 'away': None}
+        rec = od[0] if isinstance(od, list) and od else od
+        bo = rec.get('bookmakerOdds') if isinstance(rec, dict) else None
+        if not isinstance(bo, dict):
+            return best
+        for bkv in bo.values():
+            m = ((bkv or {}).get('markets') or {}).get(self.MKT_1X2) or {}
+            outs = m.get('outcomes') or {}
+            for oid, side in self.OUTCOMES.items():
+                players = (outs.get(oid) or {}).get('players') or {}
+                try:
+                    pr = float((players.get('0') or {}).get('price'))
+                except (TypeError, ValueError):
+                    continue
+                if pr > 1.0 and (best[side] is None or pr > best[side]):
+                    best[side] = pr
+        return best
 
     def fetch(self, code):
-        return []
+        import datetime as dt
+        tid = self._tournament_id(code)
+        if not tid:
+            return []
+        now = dt.datetime.now(dt.timezone.utc)
+        fx = self._as_list(self._get('/fixtures', {
+            'tournamentId': tid, 'statusId': 0,
+            'from': now.strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'to': (now + dt.timedelta(days=7)).strftime('%Y-%m-%dT%H:%M:%SZ')}))
+        out = []
+        for f in fx[:self.MAX_ODDS_CALLS]:
+            hraw = f.get('participant1Name')
+            araw = f.get('participant2Name')
+            when = f.get('startTime')
+            fid = f.get('fixtureId')
+            if not (hraw and araw and when and fid):
+                continue
+            best = {'home': None, 'draw': None, 'away': None}
+            try:
+                best = self._parse_odds(self._get('/odds', {'fixtureId': fid, 'oddsFormat': 'decimal'}))
+            except ProviderExhausted:
+                raise
+            except Exception:
+                pass
+            out.append({'home': _norm(hraw), 'away': _norm(araw),
+                        'home_raw': hraw, 'away_raw': araw,
+                        'commence_time': when, 'odds': best})
+        return out
+
+    def raw_fetch(self, code):
+        tid = self._tournament_id(code) if self.league_id(code) else None
+        if not tid:
+            return {'tournament_id': None,
+                    'tournaments': self._get('/tournaments', {'sportId': self.SPORT_ID})}
+        return {'tournament_id': tid,
+                'fixtures': self._get('/fixtures', {'tournamentId': tid, 'statusId': 0})}
 
 
 # Priority order. Add API-Football, SharpAPI, TheRundown, SportsGameOdds, OddsPapi
@@ -489,8 +608,10 @@ class OddsPapiProvider(Provider):
 # NOTE: API-Football's FREE tier only serves previous-season data (no current
 # fixtures), so ApiFootballProvider is kept defined but left OUT of the live
 # chain. Re-add it here if the API-Football plan is ever upgraded.
+# NOTE: SharpApiProvider is US-sports only (no soccer/EPL), so it's excluded
+# from the live chain; class kept for reference.
 PROVIDER_CLASSES = [TheRundownProvider, TheOddsAPIProvider,
-                    SportsGameOddsProvider, SharpApiProvider, OddsPapiProvider]
+                    SportsGameOddsProvider, OddsPapiProvider]
 
 
 class OddsManager:
